@@ -1,11 +1,11 @@
 # 진행 상황
-마지막 갱신: 2026-11-24 02:40 KST
+마지막 갱신: 2026-11-24 03:35 KST
 
 ## 체크리스트
 - [x] 0단계 환경 확인과 준비
 - [x] 1단계 백엔드 규칙 엔진 (단위 테스트 153개 통과)
 - [x] 2단계 분석 API (단위 19개, 통합 8개 통과, 실제 호출 확인)
-- [ ] 3단계 프론트엔드 연결과 배너
+- [x] 3단계 프론트엔드 연결과 배너 (Jest 통과, 대상 파일 타입 검사 오류 0)
 - [ ] 4단계 Run 가로채기와 확인 모달
 - [ ] 5단계 설정 모달
 - [ ] 6단계 품질 점검
@@ -13,8 +13,8 @@
 - [ ] 8단계 마무리 문서
 
 ## 지금 하는 일 / 다음에 할 일
-- 지금: 3단계 프론트엔드 연결과 배너 (타입, 액션, 리듀서, 버튼, 배너)
-- 다음: 4단계 Run 가로채기와 확인 모달
+- 지금: 4단계 Run 가로채기와 확인 모달
+- 다음: 5단계 설정 모달
 
 ## 결정 사항 (무엇을, 왜)
 - **examples 역할/DB를 직접 만들었다.** `db-light` 볼륨에 `examples` 역할과 DB가 없어서 `superset-init-light`가 `Exited (1)`로 죽어 있었다(백엔드는 `Created` 상태로 한 번도 뜨지 못함). 원인은 저장소의 `docker/docker-entrypoint-initdb.d/examples-init.sh`가 `psql`을 DB 이름 없이 불러 기본 DB `superset`에 붙으려 하는데, light 구성의 DB 이름은 `superset_light`라서 최초 초기화 때 실패한 것. 볼륨을 지우지 않고, 같은 스크립트를 `PGDATABASE=superset_light`로 한 번 실행해 역할과 DB만 추가했다. 그 뒤 `up -d`로 초기화가 `Exited (0)`으로 끝났다.
@@ -28,6 +28,13 @@
 - **요청의 `rules`는 서버 기본값 위에 규칙별·키별로 덮어쓴다.** `{"R1": {"enabled": false}}`만 보내면 R1의 수준과 나머지 규칙은 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES` 값을 그대로 쓴다.
 - **DB 접근 권한 확인은 `estimate`와 같은 호출을 썼고, 그 호출은 6.1.0에서 실제로는 거부하지 않는다.** `security_manager.raise_for_access(database=...)`는 `table`·`query`·`sql` 없이 DB만 넘기면 어떤 분기에도 걸리지 않고 그냥 끝난다(`superset/security/manager.py` 2484행 `if database and table or query:`). 즉 기존 `QueryEstimationCommand.validate()`의 접근 확인도 사실상 동작하지 않는다(상위 코드의 문제, 이번 범위 밖이라 고치지 않음). 분석은 DB에 아무것도 보내지 않는 정적 검사이고 결과는 사용자가 보낸 SQL에만 의존하므로 설계대로 같은 호출을 그대로 썼다. 실제 관문은 `can_read on SQLLab` 권한과 DB 존재 여부(없으면 404)다. 통합 테스트로 확인: Gamma+sql_lab 사용자는 200, SQLLab 권한이 없는 사용자는 403.
 - **Jinja는 `estimate`와 똑같이 `template_params`가 있을 때만 렌더링한다.** 파라미터 없이 `{% if %}` 같은 Jinja 블록을 쓴 쿼리는 파싱에 실패해 "분석 불가(PARSE)" 정보 항목이 나온다.
+- **프론트엔드 테스트와 타입 검사는 개발 서버 없이 일회성 컨테이너로 돌린다.** 백엔드가 떠 있는 상태에서 프론트 파일을 고치면 개발 서버의 타입 재검사가 메모리를 넘겨 `superset-node-light`가 또 OOM으로 죽었다(03:05). 그래서 작업 중에는 개발 서버를 내려 두고, Jest와 `tsc`를 `docker compose run --rm --no-deps superset-node-light ...`로 실행한다. 개발 서버는 브라우저 확인 때만 "환경 메모"의 순서로 올린다.
+- **전체 타입 검사 대신 "바뀐 파일만" 타입 검사.** 지시서가 `npm run type`(전체)을 금지했고 개발 서버의 검사기는 메모리 때문에 못 쓰므로, 바뀐 파일과 그 테스트만 `include`한 임시 tsconfig를 Git이 무시하는 `superset-frontend/node_modules/.cache/team9-tsc/tsconfig.json`에 두고 `tsc -p`로 돌린다. 의존하는 파일까지 4,789개를 10초, 1.3GB로 검사한다. 개발 서버 검사와 달리 테스트 파일도 검사한다.
+- **분석 결과가 없을 때 수동 분석 버튼은 토스트로 알린다.** 설계상 findings가 없으면 배너를 띄우지 않는데, 그러면 "분석" 버튼을 눌러도 아무 반응이 없어 보인다. 버튼으로 분석했을 때만 "No issues were found in the query." 성공 토스트를 띄운다.
+- **분석 요청이 실패하면 배너 자리에 정보 수준으로 "The query could not be analyzed: …"를 보여 준다.** 조용히 넘어가면 보호 기능이 꺼진 줄 모르기 때문. 실행은 막지 않는다.
+- **재분석 중에는 이전 결과를 유지한다.** `QUERY_ANALYSIS_STARTED`에서 결과를 지우면 배너가 사라졌다 다시 나타나며 편집기 높이가 출렁인다. `status`만 `running`으로 바꾸고 `result`는 둔다.
+- **설정이 바뀌면 분석 결과를 비운다.** `SET_QUERY_ANALYSIS_SETTINGS`에서 `queryAnalyses`를 `{}`로 되돌린다. 이전 규칙으로 계산한 결과가 남아 있으면 틀린 정보가 되기 때문.
+- **설정의 `enabled`가 꺼져 있으면 분석 버튼과 배너를 숨긴다.** 설정(톱니) 버튼은 플래그가 켜져 있는 한 항상 보이게 해서 다시 켤 수 있게 한다(5단계).
 
 ## 설계와 달라진 점
 규칙 엔진 (`superset/sql/analyze.py`). 컨테이너에서 sqlglot 28.10.0 AST를 직접 찍어 보고 정했다.
@@ -49,6 +56,15 @@ API
 - `AnalyzeQuerySchema`는 `EstimateQueryCostSchema`를 상속하고 `sql` 설명만 바꿨다. 규칙 설정 검증용으로 `QueryAnalysisRuleSchema`(enabled: bool, level: info|warning|danger)를 추가했다. 잘못된 수준 이름은 400.
 - 플래그가 꺼져 있으면 엔드포인트가 404를 돌려준다(설계에는 없던 동작, 위 결정 사항 참고).
 
+프론트엔드
+
+- **`analyzeQuery(queryEditor, sql?)`, `runQueryFromSqlEditor(..., sql?)`에 선택 인자 `sql`을 추가했다.** 분석은 비동기인데 `Ctrl+Shift+Enter`(현재 문장 실행)는 문장을 선택 → 실행 → 선택 해제를 한 번에 한다. 분석 응답을 기다리는 동안 선택이 풀리므로, 나중에 `startQuery()`가 상태를 다시 읽으면 문장 하나가 아니라 편집기 전체가 실행된다. 그래서 Run을 누른 순간의 SQL을 잡아 두고, 그 SQL을 분석하고, 확인 후에도 바로 그 SQL을 실행한다. 인자를 안 주면 두 함수 모두 기존과 똑같이 동작한다.
+- **`src/SqlLab/middlewares/persistSqlLabStateEnhancer.ts`도 고쳤다(설계 표에는 없는 파일).** `SQLLAB_BACKEND_PERSISTENCE`가 꺼진 구성에서는 이 파일이 `sqlLab` 상태의 모든 키를 localStorage에 쓴다. `queryAnalyses`를 저장하지 않는다는 요구를 지키려면 여기서 걸러야 한다. 걸러낼 키 목록(`NON_PERSISTENT_STATE_KEYS`)은 설계가 지목한 `utils/reduxStateToLocalStorageHelper.ts`에 두었다. `queryAnalysisSettings`도 같이 제외했다(전용 키 `sqlLab.queryAnalysisSettings`에 따로 저장하므로). 플래그가 꺼진 경우 저장되는 내용은 기존과 바이트 단위로 같다.
+- **`QueryAnalysisPanel`에서 `QueryAnalysisFindingList`를 함께 export한다.** 배너와 확인 모달이 같은 목록을 쓴다.
+- **규칙·수준 표시 이름과 `isLevelAtLeast()`, `sanitizeQueryAnalysisSettings()`를 `utils/queryAnalysisSettings.ts`에 같이 뒀다.** 설계의 세 가지(`load…`, `save…`, `DEFAULT_…`) 외 추가분.
+- **`SqlLabRootState.sqlLab`의 두 필드는 선택(`?`)으로 선언했다.** 기존 `queryCostEstimates?`와 같은 방식. 필수로 하면 기존 테스트 픽스처 수십 곳이 타입 오류가 난다.
+- **SqlEditor 통합 테스트는 새 파일 `SqlEditor/SqlEditorQueryAnalysis.test.tsx`에 뒀다.** 기존 `SqlEditor.test.tsx`는 건드리지 않았다.
+
 ## 건너뛴 것과 이유
 (아직 없음)
 
@@ -69,6 +85,11 @@ API
   `docker compose -f docker-compose-light.yml exec -T superset-light sh -c 'mkdir -p /tmp/ff/scripts && cat > /tmp/ff/scripts/extract_feature_flags.py && ln -sfn /app/superset /tmp/ff/superset && python /tmp/ff/scripts/extract_feature_flags.py' < scripts/extract_feature_flags.py > docs/static/feature-flags.json`
 - **분석 API 응답 시간** (컨테이너 안에서 `requests`로 각 30회, examples DB): 쉼표 조인·`SELECT *`·정상·깨진 SQL 모두 중앙값 4~5ms, 20문장 스크립트 10ms, UNION 200개짜리 긴 쿼리 32ms(p95 139ms). 코드 재시작 직후 첫 호출만 190ms. 목표 0.3초 이내.
 - 실제 호출 결과: 쉼표 조인(`SELECT * FROM bart_lines, project_management`) → `level: danger`, R1+R2+R3 / `SELECT * FROM birth_names WHERE gender = 'boy'` → `info`, R3 / `SELECT name, num FROM birth_names WHERE state = 'CA' LIMIT 10` → findings 없음, `level: null` / `database_id` 누락 → 400 / `SELECT FROM WHERE` → 200, PARSE 항목 / 없는 DB → 404.
+- **프론트엔드 Jest (개발 서버 없이, 동작 확인됨)**:
+  `docker compose -f docker-compose-light.yml run --rm --no-deps superset-node-light sh -c "cd /app/superset-frontend && npx cross-env NODE_ENV=test jest --maxWorkers=1 <테스트 경로>"`
+- **프론트엔드 타입 검사 (바뀐 파일만)**:
+  `docker compose -f docker-compose-light.yml run --rm --no-deps superset-node-light sh -c "cd /app/superset-frontend && NODE_OPTIONS=--max-old-space-size=4096 npx tsc -p node_modules/.cache/team9-tsc/tsconfig.json"`
+- **프론트엔드 린트**: 위와 같은 `run --rm --no-deps` 안에서 `npx prettier --write <파일> && npx oxlint --config oxlint.json <파일>`. oxlint 경고 21건은 모두 기존 코드의 것(내가 추가한 줄에는 없음), 오류 0.
 - **프론트 컨테이너가 OOM으로 죽었을 때 살리는 순서** (`docker inspect superset-superset-node-light-1 --format '{{.State.OOMKilled}}'`가 true):
   1. `docker compose -f docker-compose-light.yml stop superset-light`
   2. `docker compose -f docker-compose-light.yml up -d --no-deps superset-node-light`

@@ -639,3 +639,111 @@ describe('sqlLabReducer', () => {
     });
   });
 });
+
+const analysisResult = {
+  level: 'danger' as const,
+  statement_count: 1,
+  findings: [
+    {
+      rule_id: 'R1',
+      level: 'danger' as const,
+      statement_index: 0,
+      message: '"b" is joined without a join condition.',
+      detail: { tables: ['a', 'b'] },
+    },
+  ],
+  explain: null,
+};
+const analyzedQueryEditor = initialState.queryEditors[0];
+
+test('QUERY_ANALYSIS_STARTED marks the analysis of the tab as running', () => {
+  const newState = sqlLabReducer(initialState, {
+    type: actions.QUERY_ANALYSIS_STARTED,
+    query: analyzedQueryEditor,
+  });
+
+  expect(newState.queryAnalyses).toEqual({
+    [analyzedQueryEditor.id]: { status: 'running', result: undefined },
+  });
+});
+
+test('QUERY_ANALYSIS_STARTED keeps the previous result while running', () => {
+  const state = sqlLabReducer(initialState, {
+    type: actions.QUERY_ANALYSIS_RETURNED,
+    query: analyzedQueryEditor,
+    json: { result: analysisResult },
+  });
+
+  const newState = sqlLabReducer(state, {
+    type: actions.QUERY_ANALYSIS_STARTED,
+    query: analyzedQueryEditor,
+  });
+
+  expect(newState.queryAnalyses?.[analyzedQueryEditor.id]).toEqual({
+    status: 'running',
+    result: analysisResult,
+  });
+});
+
+test('QUERY_ANALYSIS_RETURNED stores the result by editor tab', () => {
+  const otherQueryEditor = initialState.queryEditors[1];
+  let newState = sqlLabReducer(initialState, {
+    type: actions.QUERY_ANALYSIS_RETURNED,
+    query: analyzedQueryEditor,
+    json: { result: analysisResult },
+  });
+  newState = sqlLabReducer(newState, {
+    type: actions.QUERY_ANALYSIS_RETURNED,
+    query: otherQueryEditor,
+    json: { result: { ...analysisResult, level: null, findings: [] } },
+  });
+
+  expect(newState.queryAnalyses).toEqual({
+    [analyzedQueryEditor.id]: { status: 'done', result: analysisResult },
+    [otherQueryEditor.id]: {
+      status: 'done',
+      result: { ...analysisResult, level: null, findings: [] },
+    },
+  });
+});
+
+test('QUERY_ANALYSIS_FAILED stores the error and drops the result', () => {
+  const state = sqlLabReducer(initialState, {
+    type: actions.QUERY_ANALYSIS_RETURNED,
+    query: analyzedQueryEditor,
+    json: { result: analysisResult },
+  });
+
+  const newState = sqlLabReducer(state, {
+    type: actions.QUERY_ANALYSIS_FAILED,
+    query: analyzedQueryEditor,
+    error: 'Internal server error',
+  });
+
+  expect(newState.queryAnalyses?.[analyzedQueryEditor.id]).toEqual({
+    status: 'failed',
+    error: 'Internal server error',
+  });
+});
+
+test('SET_QUERY_ANALYSIS_SETTINGS replaces the settings and clears the results', () => {
+  const state = sqlLabReducer(initialState, {
+    type: actions.QUERY_ANALYSIS_RETURNED,
+    query: analyzedQueryEditor,
+    json: { result: analysisResult },
+  });
+  const settings = {
+    enabled: true,
+    autoRun: false,
+    blockLevel: 'warning' as const,
+    rules: { R1: { enabled: false, level: 'danger' as const } },
+  };
+
+  const newState = sqlLabReducer(state, {
+    type: actions.SET_QUERY_ANALYSIS_SETTINGS,
+    queryAnalysisSettings: settings,
+  });
+
+  expect(newState.queryAnalysisSettings).toEqual(settings);
+  expect(newState.queryAnalyses).toEqual({});
+});

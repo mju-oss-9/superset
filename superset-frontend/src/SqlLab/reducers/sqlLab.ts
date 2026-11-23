@@ -343,6 +343,52 @@ export default function sqlLabReducer(
         },
       };
     },
+    [actions.QUERY_ANALYSIS_STARTED]() {
+      const id = action.query!.id!;
+      return {
+        ...state,
+        queryAnalyses: {
+          ...state.queryAnalyses,
+          // the previous result stays visible until the new one arrives
+          [id]: {
+            result: state.queryAnalyses?.[id]?.result,
+            status: 'running',
+          },
+        },
+      };
+    },
+    [actions.QUERY_ANALYSIS_RETURNED]() {
+      return {
+        ...state,
+        queryAnalyses: {
+          ...state.queryAnalyses,
+          [action.query!.id!]: {
+            status: 'done',
+            result: action.json!.result,
+          },
+        },
+      };
+    },
+    [actions.QUERY_ANALYSIS_FAILED]() {
+      return {
+        ...state,
+        queryAnalyses: {
+          ...state.queryAnalyses,
+          [action.query!.id!]: {
+            status: 'failed',
+            error: action.error,
+          },
+        },
+      };
+    },
+    [actions.SET_QUERY_ANALYSIS_SETTINGS]() {
+      return {
+        ...state,
+        queryAnalysisSettings: action.queryAnalysisSettings,
+        // results computed with the previous settings are out of date
+        queryAnalyses: {},
+      };
+    },
     [actions.START_QUERY]() {
       let newState = { ...state };
       let sqlEditorId;

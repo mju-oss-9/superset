@@ -43,6 +43,8 @@ import {
 import { Alert } from '@apache-superset/core/components';
 import { css, styled, useTheme } from '@apache-superset/core/theme';
 import type {
+  QueryAnalysisResult,
+  QueryAnalysisSettings,
   QueryEditor,
   SqlLabRootState,
   CursorPosition,
@@ -64,6 +66,8 @@ import { Menu, MenuItemType } from '@superset-ui/core/components/Menu';
 import { detectOS } from 'src/utils/common';
 import {
   addNewQueryEditor,
+  addSuccessToast,
+  analyzeQuery,
   CtasEnum,
   estimateQueryCost,
   persistEditorHeight,
@@ -106,11 +110,14 @@ import {
   Logger,
 } from 'src/logger/LogUtils';
 import { CopyToClipboard } from 'src/components';
+import { DEFAULT_QUERY_ANALYSIS_SETTINGS } from 'src/SqlLab/utils/queryAnalysisSettings';
 import TemplateParamsEditor from '../TemplateParamsEditor';
 import SouthPane from '../SouthPane';
 import SaveQuery, { QueryPayload } from '../SaveQuery';
 import ScheduleQueryButton from '../ScheduleQueryButton';
 import EstimateQueryCostButton from '../EstimateQueryCostButton';
+import AnalyzeQueryButton from '../AnalyzeQueryButton';
+import QueryAnalysisPanel from '../QueryAnalysisPanel';
 import ShareSqlLabQuery from '../ShareSqlLabQuery';
 import EditorWrapper from '../EditorWrapper';
 import RunQueryActionButton from '../RunQueryActionButton';
@@ -267,6 +274,17 @@ const SqlEditor: FC<Props> = ({
         currentQueryEditorId: tabHistory.slice(-1)[0],
       };
     }, shallowEqual);
+
+  const queryAnalysisSettings = useSelector<
+    SqlLabRootState,
+    QueryAnalysisSettings
+  >(
+    ({ sqlLab }) =>
+      sqlLab.queryAnalysisSettings ?? DEFAULT_QUERY_ANALYSIS_SETTINGS,
+  );
+  const isQueryAnalysisEnabled =
+    isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) &&
+    queryAnalysisSettings.enabled;
 
   const logAction = useLogAction({ queryEditorId: queryEditor.id });
   const isActive = currentQueryEditorId === queryEditor.id;
@@ -677,6 +695,18 @@ const SqlEditor: FC<Props> = ({
     }
   };
 
+  const analyzeCurrentQuery = async () => {
+    if (!database) {
+      return;
+    }
+    const result = (await dispatch(analyzeQuery(queryEditor))) as unknown as
+      | QueryAnalysisResult
+      | undefined;
+    if (result && result.findings.length === 0) {
+      dispatch(addSuccessToast(t('No issues were found in the query.')));
+    }
+  };
+
   const handleToggleAutocompleteEnabled = () => {
     setItem(LocalStorageKeys.SqllabIsAutocompleteEnabled, !autocompleteEnabled);
     setAutocompleteEnabled(!autocompleteEnabled);
@@ -841,6 +871,13 @@ const SqlEditor: FC<Props> = ({
           defaultQueryLimit={defaultQueryLimit}
         />
         <Divider type="vertical" />
+        {isQueryAnalysisEnabled && (
+          <AnalyzeQueryButton
+            queryEditorId={queryEditor.id}
+            onAnalyze={analyzeCurrentQuery}
+            tooltip={t('Analyze the query for risky patterns')}
+          />
+        )}
         {isFeatureEnabled(FeatureFlag.EstimateQueryCost) &&
           database?.allows_cost_estimate && (
             <EstimateQueryCostButton
@@ -991,6 +1028,9 @@ const SqlEditor: FC<Props> = ({
               }
             </AutoSizer>
           </div>
+          {isQueryAnalysisEnabled && (
+            <QueryAnalysisPanel queryEditorId={queryEditor.id} />
+          )}
           {SqlFormExtension && (
             <SqlFormExtension
               queryEditorId={queryEditor.id}

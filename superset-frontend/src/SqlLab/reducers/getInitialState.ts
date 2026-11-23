@@ -28,6 +28,7 @@ import {
   LatestQueryEditorVersion,
   QueryEditorVersion,
 } from 'src/SqlLab/types';
+import { loadQueryAnalysisSettings } from 'src/SqlLab/utils/queryAnalysisSettings';
 
 export function dedupeTabHistory(tabHistory: string[]) {
   return tabHistory.reduce<string[]>(
@@ -276,6 +277,8 @@ export default function getInitialState({
       queriesLastUpdate: Date.now(),
       editorTabLastUpdatedAt,
       queryCostEstimates: {},
+      queryAnalyses: {},
+      queryAnalysisSettings: loadQueryAnalysisSettings(),
       unsavedQueryEditor,
       lastUpdatedActiveTab,
       destroyedQueryEditors,

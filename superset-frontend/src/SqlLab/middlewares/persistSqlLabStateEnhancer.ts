@@ -31,6 +31,7 @@ import {
   emptyTablePersistData,
   emptyQueryResults,
   clearQueryEditors,
+  NON_PERSISTENT_STATE_KEYS,
 } from '../utils/reduxStateToLocalStorageHelper';
 import { BYTES_PER_CHAR, KB_STORAGE } from '../constants';
 
@@ -137,15 +138,17 @@ const sqlLabPersistStateConfig = {
           }
           if (path === 'sqlLab') {
             subset[path] = Object.fromEntries(
-              Object.entries(state[path]).map(([key, value]) => {
-                const helper = CLEAR_ENTITY_HELPERS_MAP[
-                  key as keyof ClearEntityHelpersMap
-                ] as ((val: ClearEntityHelperValue) => unknown) | undefined;
-                return [
-                  key,
-                  helper?.(value as ClearEntityHelperValue) ?? value,
-                ];
-              }),
+              Object.entries(state[path])
+                .filter(([key]) => !NON_PERSISTENT_STATE_KEYS.has(key))
+                .map(([key, value]) => {
+                  const helper = CLEAR_ENTITY_HELPERS_MAP[
+                    key as keyof ClearEntityHelpersMap
+                  ] as ((val: ClearEntityHelperValue) => unknown) | undefined;
+                  return [
+                    key,
+                    helper?.(value as ClearEntityHelperValue) ?? value,
+                  ];
+                }),
             );
           }
         });

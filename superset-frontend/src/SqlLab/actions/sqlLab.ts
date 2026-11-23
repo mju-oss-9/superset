@@ -42,10 +42,20 @@ import { LOG_ACTIONS_SQLLAB_FETCH_FAILED_QUERY } from 'src/logger/LogUtils';
 import type { BootstrapData } from 'src/types/bootstrapTypes';
 import getBootstrapData from 'src/utils/getBootstrapData';
 import { logEvent } from 'src/logger/actions';
-import type { QueryEditor, SqlLabRootState, Table } from '../types';
+import type {
+  QueryAnalysisResult,
+  QueryAnalysisSettings,
+  QueryEditor,
+  SqlLabRootState,
+  Table,
+} from '../types';
 import { newQueryTabName } from '../utils/newQueryTabName';
 import getInitialState from '../reducers/getInitialState';
 import { rehydratePersistedState } from '../utils/reduxStateToLocalStorageHelper';
+import {
+  DEFAULT_QUERY_ANALYSIS_SETTINGS,
+  saveQueryAnalysisSettings,
+} from '../utils/queryAnalysisSettings';
 import { PREVIEW_QUERY_LIMIT } from '../constants';
 import { EMPTY_STATE_QE_ID } from '../hooks/useQueryEditor';
 
@@ -168,6 +178,11 @@ export const COST_ESTIMATE_STARTED = 'COST_ESTIMATE_STARTED';
 export const COST_ESTIMATE_RETURNED = 'COST_ESTIMATE_RETURNED';
 export const COST_ESTIMATE_FAILED = 'COST_ESTIMATE_FAILED';
 
+export const QUERY_ANALYSIS_STARTED = 'QUERY_ANALYSIS_STARTED';
+export const QUERY_ANALYSIS_RETURNED = 'QUERY_ANALYSIS_RETURNED';
+export const QUERY_ANALYSIS_FAILED = 'QUERY_ANALYSIS_FAILED';
+export const SET_QUERY_ANALYSIS_SETTINGS = 'SET_QUERY_ANALYSIS_SETTINGS';
+
 export const CREATE_DATASOURCE_STARTED = 'CREATE_DATASOURCE_STARTED';
 export const CREATE_DATASOURCE_SUCCESS = 'CREATE_DATASOURCE_SUCCESS';
 export const CREATE_DATASOURCE_FAILED = 'CREATE_DATASOURCE_FAILED';
@@ -201,6 +216,7 @@ export interface SqlLabAction {
   dbId?: number;
   // State and config
   sqlLabInitialState?: SqlLabRootState['sqlLab'];
+  queryAnalysisSettings?: QueryAnalysisSettings;
   sql?: string | null;
   name?: string;
   catalog?: string | null;
@@ -391,6 +407,85 @@ export function estimateQueryCost(
   };
 }
 
+/**
+ * Statically analyzes the query of an editor tab for risky patterns.
+ *
+ * The returned promise resolves to the analysis result, or to `undefined` when
+ * the analysis could not be done. It never rejects, so a failed analysis can't
+ * get in the way of running the query.
+ *
+ * @param queryEditor - The editor tab to analyze
+ * @param sql - Analyze this SQL instead of the selected text or the whole
+ *   editor content
+ */
+export function analyzeQuery(
+  queryEditor: QueryEditor,
+  sql?: string,
+): SqlLabThunkAction<Promise<QueryAnalysisResult | undefined>> {
+  return (dispatch: AppDispatch, getState: GetState) => {
+    const state = getState();
+    const {
+      dbId,
+      catalog,
+      schema,
+      sql: editorSql,
+      selectedText,
+      templateParams,
+    } = getUpToDateQuery(state, queryEditor);
+    const { rules } =
+      state.sqlLab.queryAnalysisSettings ?? DEFAULT_QUERY_ANALYSIS_SETTINGS;
+
+    let parsedTemplateParams = {};
+    try {
+      parsedTemplateParams = JSON.parse(templateParams || '{}');
+    } catch {
+      // invalid template params are reported when the query runs
+    }
+
+    const postPayload = {
+      database_id: dbId,
+      catalog,
+      schema,
+      sql: sql ?? (selectedText || editorSql),
+      template_params: parsedTemplateParams,
+      rules,
+    };
+
+    dispatch({ type: QUERY_ANALYSIS_STARTED, query: queryEditor });
+    return SupersetClient.post({
+      endpoint: '/api/v1/sqllab/analyze/',
+      body: JSON.stringify(postPayload),
+      headers: { 'Content-Type': 'application/json' },
+    })
+      .then(({ json }) => {
+        dispatch({ type: QUERY_ANALYSIS_RETURNED, query: queryEditor, json });
+        return json.result as QueryAnalysisResult;
+      })
+      .catch(response =>
+        getClientErrorObject(response).then(error => {
+          const message =
+            error.error || error.statusText || t('Failed to analyze the query');
+          dispatch({
+            type: QUERY_ANALYSIS_FAILED,
+            query: queryEditor,
+            error: message,
+          });
+          return undefined;
+        }),
+      );
+  };
+}
+
+/**
+ * Applies the query analysis settings and stores them in the browser.
+ */
+export function setQueryAnalysisSettings(
+  settings: QueryAnalysisSettings,
+): SqlLabAction {
+  saveQueryAnalysisSettings(settings);
+  return { type: SET_QUERY_ANALYSIS_SETTINGS, queryAnalysisSettings: settings };
+}
+
 export function clearInactiveQueries(interval: number): SqlLabAction {
   return { type: CLEAR_INACTIVE_QUERIES, interval };
 }
@@ -570,13 +665,14 @@ export function runQueryFromSqlEditor(
   tempTable?: string,
   ctas?: boolean,
   ctasMethod?: string,
+  sql?: string,
 ): SqlLabThunkAction {
   return function (dispatch: AppDispatch, getState: GetState) {
     const qe = getUpToDateQuery(getState(), queryEditor, queryEditor.id);
     const query: Query = {
       id: nanoid(11),
       dbId: qe.dbId,
-      sql: qe.selectedText || qe.sql,
+      sql: sql ?? (qe.selectedText || qe.sql),
       sqlEditorId: qe.tabViewId ?? qe.id,
       sqlEditorImmutableId: qe.immutableId,
       tab: qe.name,
