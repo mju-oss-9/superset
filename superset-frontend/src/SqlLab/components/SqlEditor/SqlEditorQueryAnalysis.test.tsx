@@ -196,6 +196,12 @@ const executeCalls = () => fetchMock.callHistory.calls(EXECUTE_ENDPOINT);
 const executePayload = (index = 0) =>
   JSON.parse(executeCalls()[index].options.body as string);
 
+// the run button turns into a stop button while the query is running
+const waitForQueryToFinish = async (runButton: HTMLElement) => {
+  await waitFor(() => expect(executeCalls().length).toBeGreaterThan(0));
+  await waitFor(() => expect(runButton).toHaveTextContent('Run'));
+};
+
 // gives pending promises and timers a chance to run something unexpected
 const flushAsyncWork = () =>
   act(async () => {
@@ -412,6 +418,7 @@ test.each([
   ['a server error', 500],
   ['a missing endpoint', 404],
   ['a network error', { throws: new TypeError('Failed to fetch') }],
+  ['a malformed response', { result: { level: 'danger' } }],
 ])('runs the query when the analysis fails with %s', async (_, response) => {
   mockAnalysis(response);
   const { findByTestId, queryByText } = setup(createStore());
@@ -454,6 +461,40 @@ test.each([
   expect(analyzeCalls()).toHaveLength(0);
 });
 
+test('a second Run while the analysis is pending does not run the query twice', async () => {
+  fetchMock.removeRoute(ANALYZE_ENDPOINT);
+  fetchMock.post(ANALYZE_ENDPOINT, makeResult([selectStar]), {
+    name: ANALYZE_ENDPOINT,
+    delay: 300,
+  });
+  const { findByTestId } = setup(createStore());
+  const runButton = await findByTestId('run-query-action');
+
+  fireEvent.click(runButton);
+  fireEvent.click(runButton);
+  act(() => {
+    Mousetrap.trigger('ctrl+enter');
+  });
+
+  await waitFor(() => expect(executeCalls()).toHaveLength(1));
+  await flushAsyncWork();
+  expect(analyzeCalls()).toHaveLength(1);
+  expect(executeCalls()).toHaveLength(1);
+});
+
+test('Run works again after a pending analysis has finished', async () => {
+  mockAnalysis(makeResult([selectStar]));
+  const { findByTestId } = setup(createStore());
+  const runButton = await findByTestId('run-query-action');
+
+  fireEvent.click(runButton);
+  await waitForQueryToFinish(runButton);
+  fireEvent.click(runButton);
+
+  await waitFor(() => expect(executeCalls()).toHaveLength(2));
+  expect(analyzeCalls()).toHaveLength(2);
+});
+
 test('asks for confirmation at the warning level when configured', async () => {
   mockAnalysis(makeResult([{ ...selectStar, level: 'warning' }]));
   const { findByTestId, findByText } = setup(
@@ -493,12 +534,6 @@ test('never asks for confirmation when the confirmation level is "none"', async 
   );
   expect(queryByText('Run this query anyway?')).not.toBeInTheDocument();
 });
-
-// the run button turns into a stop button while the query is running
-const waitForQueryToFinish = async (runButton: HTMLElement) => {
-  await waitFor(() => expect(executeCalls().length).toBeGreaterThan(0));
-  await waitFor(() => expect(runButton).toHaveTextContent('Run'));
-};
 
 test('stops asking in the tab after "Don\'t ask again in this tab"', async () => {
   mockAnalysis(makeResult([cartesianJoin]));
@@ -637,7 +672,7 @@ test('the run current statement hotkey runs only that statement after confirmati
   fireEvent.click(await findByRole('button', { name: 'Run anyway' }));
   await waitFor(() => expect(executeCalls()).toHaveLength(1));
   expect(analyzePayload().sql).toBe(CURRENT_STATEMENT);
-  // the selection is gone by now, but the statement that was analyzed runs
+  // the selection has been cleared, but the statement that was analyzed runs
   expect(store.getState().sqlLab.unsavedQueryEditor.selectedText).toBeFalsy();
   expect(executePayload().sql).toBe(CURRENT_STATEMENT);
 });

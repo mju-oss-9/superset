@@ -28,7 +28,12 @@ from superset.errors import ErrorLevel, SupersetError, SupersetErrorType
 from superset.exceptions import SupersetErrorException
 from superset.jinja_context import get_template_processor
 from superset.models.core import Database
-from superset.sql.analyze import analyze_sql, RuleSetting, RuleSettings
+from superset.sql.analyze import (
+    analysis_unavailable,
+    analyze_sql,
+    RuleSetting,
+    RuleSettings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +53,9 @@ class QueryAnalysisCommand(BaseCommand):
     Statically analyze a SQL Lab query before it runs.
 
     The SQL is parsed with the dialect of the database and checked against the
-    analysis rules. Nothing is sent to the analytical database.
+    analysis rules. The analysis doesn't run the query. The only step that can
+    reach the analytical database is rendering a template whose Jinja macros
+    query it (eg, ``latest_partition``), same as when estimating the cost.
     """
 
     _database_id: int
@@ -87,8 +94,23 @@ class QueryAnalysisCommand(BaseCommand):
 
         sql = self._sql
         if self._template_params:
-            template_processor = get_template_processor(self._database)
-            sql = template_processor.process_template(sql, **self._template_params)
+            try:
+                template_processor = get_template_processor(self._database)
+                sql = template_processor.process_template(
+                    sql,
+                    **self._template_params,
+                )
+            except Exception as ex:  # pylint: disable=broad-except
+                # templates are user input: a template that doesn't render is
+                # reported when the query runs, it isn't an analysis error
+                logger.info("Query analysis skipped, template not rendered: %s", ex)
+                return analysis_unavailable(
+                    __(
+                        "The query template could not be rendered, so it was "
+                        "not analyzed."
+                    ),
+                    str(ex),
+                ).to_dict()
 
         result = analyze_sql(
             sql,

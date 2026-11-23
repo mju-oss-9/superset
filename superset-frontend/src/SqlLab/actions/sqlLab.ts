@@ -465,20 +465,26 @@ export function analyzeQuery(
       timeout: QUERY_ANALYSIS_TIMEOUT_MS,
     })
       .then(({ json }) => {
+        const result = json?.result as QueryAnalysisResult | undefined;
+        if (!result || !Array.isArray(result.findings)) {
+          throw new Error(t('Unexpected response from the query analysis'));
+        }
         dispatch({ type: QUERY_ANALYSIS_RETURNED, query: queryEditor, json });
-        return json.result as QueryAnalysisResult;
+        return result;
       })
       .catch(response =>
-        getClientErrorObject(response).then(error => {
-          const message =
-            error.error || error.statusText || t('Failed to analyze the query');
-          dispatch({
-            type: QUERY_ANALYSIS_FAILED,
-            query: queryEditor,
-            error: message,
-          });
-          return undefined;
-        }),
+        getClientErrorObject(response)
+          .then(error => error.error || error.statusText)
+          // the reason is unknown when the error itself can't be read
+          .catch(() => undefined)
+          .then(message => {
+            dispatch({
+              type: QUERY_ANALYSIS_FAILED,
+              query: queryEditor,
+              error: message || t('Failed to analyze the query'),
+            });
+            return undefined;
+          }),
       );
   };
 }

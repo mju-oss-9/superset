@@ -1460,8 +1460,9 @@ SQLLAB_QUERY_COST_ESTIMATE_TIMEOUT = int(timedelta(seconds=10).total_seconds())
 # Default rules of the SQL Lab query analysis (SQLLAB_QUERY_ANALYSIS feature
 # flag). Each rule can be turned on or off and given a level: "info" and
 # "warning" only show a banner, "danger" also asks for confirmation before the
-# query runs. A request to the analysis API can override them per rule, which
-# is how the settings saved by each user in SQL Lab are applied.
+# query runs. A request to the analysis API can override them per rule. SQL Lab
+# sends the settings of the user for all five rules with every request, so
+# these defaults apply to API clients that leave `rules` out.
 #   R1: join without a join condition (Cartesian product)
 #   R2: SELECT without a WHERE clause
 #   R3: SELECT *

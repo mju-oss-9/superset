@@ -71,7 +71,7 @@ class AnalyzeQuerySchema(EstimateQueryCostSchema):
     )
     with_explain = fields.Boolean(
         metadata={
-            "description": "Reserved for the EXPLAIN integration. Ignored for now."
+            "description": "Reserved for the EXPLAIN integration. It has no effect."
         },
     )
 

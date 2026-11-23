@@ -314,8 +314,11 @@ const SqlEditor: FC<Props> = ({
     sql: string;
     result: QueryAnalysisResult;
   } | null>(null);
+  const [isConfirmOpen, setIsConfirmOpen] = useState(false);
   // "Don't ask again in this tab": lasts until the page is reloaded
   const skipAnalysisConfirm = useRef(false);
+  // set while Run waits for the analysis of the query
+  const isAnalysisPending = useRef(false);
   const [showAnalysisSettings, setShowAnalysisSettings] = useState(false);
   const currentSQL = useRef<string>(queryEditor.sql);
   const showEmptyState = useMemo(
@@ -383,6 +386,13 @@ const SqlEditor: FC<Props> = ({
       return;
     }
 
+    // The run button only turns into a stop button once the query starts, so
+    // a second Run during the analysis would start the query twice.
+    if (isAnalysisPending.current) {
+      return;
+    }
+    isAnalysisPending.current = true;
+
     // Capture what would run at this moment. The "run current statement"
     // hotkey clears its selection right after calling this function, so
     // reading the editor state after the analysis would run the wrong SQL.
@@ -392,9 +402,17 @@ const SqlEditor: FC<Props> = ({
     );
     const sqlToRun = selectedText || sql;
 
-    const result = (await dispatch(
-      analyzeQuery(queryEditor, sqlToRun),
-    )) as unknown as QueryAnalysisResult | undefined;
+    let result: QueryAnalysisResult | undefined;
+    try {
+      result = (await dispatch(
+        analyzeQuery(queryEditor, sqlToRun),
+      )) as unknown as QueryAnalysisResult | undefined;
+    } catch {
+      // analyzeQuery reports its own failures, but whatever goes wrong here
+      // must not stand between the user and the query
+    } finally {
+      isAnalysisPending.current = false;
+    }
 
     if (
       result &&
@@ -402,6 +420,7 @@ const SqlEditor: FC<Props> = ({
       isLevelAtLeast(result.level, queryAnalysisSettings.blockLevel)
     ) {
       setPendingRun({ sql: sqlToRun, result });
+      setIsConfirmOpen(true);
       return;
     }
     startQuery(false, CtasEnum.Table, sqlToRun);
@@ -421,7 +440,8 @@ const SqlEditor: FC<Props> = ({
     if (dontAskAgain) {
       skipAnalysisConfirm.current = true;
     }
-    setPendingRun(null);
+    // the findings stay in place while the modal fades out
+    setIsConfirmOpen(false);
     startQuery(false, CtasEnum.Table, pendingRun.sql);
   };
 
@@ -1219,7 +1239,7 @@ const SqlEditor: FC<Props> = ({
       )}
       {isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) && (
         <QueryAnalysisConfirmModal
-          show={pendingRun !== null}
+          show={isConfirmOpen}
           findings={
             pendingRun?.result.findings.filter(finding =>
               isLevelAtLeast(finding.level, queryAnalysisSettings.blockLevel),
@@ -1227,7 +1247,7 @@ const SqlEditor: FC<Props> = ({
           }
           showStatement={(pendingRun?.result.statement_count ?? 0) > 1}
           onConfirm={confirmPendingRun}
-          onCancel={() => setPendingRun(null)}
+          onCancel={() => setIsConfirmOpen(false)}
         />
       )}
     </StyledSqlEditor>

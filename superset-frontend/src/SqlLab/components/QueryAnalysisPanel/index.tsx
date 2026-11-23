@@ -69,8 +69,6 @@ export const QueryAnalysisFindingList = ({
       css={css`
         margin: 0;
         padding-inline-start: ${theme.sizeUnit * 4}px;
-        max-height: ${theme.sizeUnit * 30}px;
-        overflow-y: auto;
       `}
     >
       {findings.map((finding, index) => (
@@ -100,8 +98,14 @@ const QueryAnalysisPanel = ({ queryEditorId }: QueryAnalysisPanelProps) => {
     state => state.sqlLab.queryAnalyses?.[queryEditorId],
   );
 
+  // The banner shares the pane with the editor, so it stays compact: a title
+  // line and at most three findings before the list scrolls.
   const bannerCss = css`
     margin-top: ${theme.sizeUnit * 2}px;
+    align-items: flex-start;
+    .ant-alert-icon {
+      margin-top: ${theme.sizeUnit}px;
+    }
   `;
 
   if (analysis?.status === 'failed') {
@@ -139,20 +143,25 @@ const QueryAnalysisPanel = ({ queryEditorId }: QueryAnalysisPanelProps) => {
           {collapsed ? t('Show details') : t('Hide details')}
         </Button>
       }
-      description={
-        collapsed ? undefined : (
-          <QueryAnalysisFindingList
-            findings={result.findings}
-            showStatement={result.statement_count > 1}
-          />
-        )
-      }
     >
       {tn(
         'Query analysis: %s finding',
         'Query analysis: %s findings',
         count,
         count,
+      )}
+      {!collapsed && (
+        <div
+          css={css`
+            max-height: ${theme.sizeUnit * 17}px;
+            overflow-y: auto;
+          `}
+        >
+          <QueryAnalysisFindingList
+            findings={result.findings}
+            showStatement={result.statement_count > 1}
+          />
+        </div>
       )}
     </Alert>
   );

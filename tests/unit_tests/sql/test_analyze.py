@@ -22,6 +22,7 @@ import pytest
 from pytest_mock import MockerFixture
 
 from superset.sql.analyze import (
+    analysis_unavailable,
     AnalysisLevel,
     AnalysisResult,
     analyze_script,
@@ -184,6 +185,17 @@ def test_cartesian_join_detected(sql: str, engine: str, tables: list[str]) -> No
         ("SELECT t.x FROM t ARRAY JOIN arr AS a", "clickhousedb"),
         ("SELECT t.x FROM tbl t, t.items AS item", "bigquery"),
         ("SELECT a.x FROM a CROSS APPLY fn(a.id) x", "mssql"),
+        # a struct field: the qualifier of `e.payload.user_id` is `e`
+        ("SELECT 1 FROM users u, events e WHERE e.payload.user_id = u.id", "trino"),
+        ("SELECT 1 FROM events e, users u WHERE e.payload.user_id = u.id", "trino"),
+        ("SELECT 1 FROM users u, events e WHERE e.payload.user_id = u.id", "bigquery"),
+        # two sources with the same name: which one a column means is unknown
+        ("SELECT 1 FROM s1.t, s2.t WHERE s1.t.id = s2.t.id", "postgresql"),
+        # a column of a table that isn't a source of this query (correlated)
+        (
+            "SELECT 1 FROM o WHERE EXISTS (SELECT 1 FROM a, b WHERE a.id = o.id)",
+            "postgresql",
+        ),
         ("SELECT a.x FROM a", "postgresql"),
         ("SELECT 1", "postgresql"),
     ],
@@ -459,12 +471,53 @@ def test_unconditional_mutation_detected(
 
 
 @pytest.mark.parametrize(
+    "sql, engine",
+    [
+        ("UPDATE a JOIN b ON a.id = b.id SET a.x = b.x", "mysql"),
+        ("DELETE a FROM a JOIN b ON a.id = b.id", "mysql"),
+        ("UPDATE a SET x = b.x FROM a INNER JOIN b ON a.id = b.id", "mssql"),
+        ("DELETE a FROM a INNER JOIN b ON a.id = b.id", "mssql"),
+    ],
+)
+def test_unconditional_mutation_not_detected_with_join_condition(
+    sql: str,
+    engine: str,
+) -> None:
+    """
+    R5 ignores an UPDATE or DELETE that is filtered by a join condition.
+    """
+    assert analyze_sql(sql, engine, only("R5")).findings == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # no condition between the two tables at all
+        "UPDATE a SET x = b.x FROM b",
+        "DELETE FROM a USING b",
+        # the join condition belongs to a subquery, not to the UPDATE
+        "UPDATE a SET x = (SELECT MAX(y) FROM c JOIN d ON c.id = d.id)",
+    ],
+)
+def test_unconditional_mutation_detected_without_own_join_condition(
+    sql: str,
+) -> None:
+    """
+    R5 still reports mutations that no WHERE or join condition restricts.
+    """
+    assert rule_ids(analyze_sql(sql, "postgresql", only("R5"))) == ["R5"]
+
+
+@pytest.mark.parametrize(
     "sql",
     [
         "UPDATE t SET a = 1 WHERE id = 2",
         "DELETE FROM t WHERE id = 1",
         "UPDATE t SET a = u.a FROM u WHERE t.id = u.id",
         "DELETE FROM t USING u WHERE t.id = u.id",
+        # the join condition limits the rows that are changed
+        "UPDATE a SET x = b.x FROM a INNER JOIN b ON a.id = b.id",
+        "UPDATE a SET x = b.x FROM a JOIN b USING (id)",
         "INSERT INTO t (a) VALUES (1)",
         "INSERT INTO t SELECT a FROM u",
         "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1",
@@ -704,6 +757,28 @@ def test_failing_rule_does_not_fail_the_analysis(mocker: MockerFixture) -> None:
     result = analyze_sql("SELECT * FROM a, b", "postgresql")
 
     assert rule_ids(result) == ["R2", "R3"]
+
+
+def test_analysis_unavailable() -> None:
+    """
+    The result for a query that wasn't analyzed has one informational finding.
+    """
+    result = analysis_unavailable("Not analyzed.", "the reason")
+
+    assert result.to_dict() == {
+        "level": "info",
+        "statement_count": 0,
+        "findings": [
+            {
+                "rule_id": PARSE_RULE_ID,
+                "level": "info",
+                "statement_index": 0,
+                "message": "Not analyzed.",
+                "detail": {"error": "the reason"},
+            }
+        ],
+        "explain": None,
+    }
 
 
 def test_non_sqlglot_engine_is_skipped() -> None:

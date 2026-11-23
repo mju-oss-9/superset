@@ -279,6 +279,41 @@ def test_run_skips_template_processing_without_params(
     mock_get_template_processor.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("undefined template variable"),
+        TypeError("got multiple values for argument 'sql'"),
+    ],
+)
+@patch("superset.commands.sql_lab.analyze.get_template_processor")
+@patch("superset.commands.sql_lab.analyze.security_manager", new_callable=MagicMock)
+@patch("superset.commands.sql_lab.analyze.db")
+def test_run_does_not_raise_when_template_fails(
+    mock_db: MagicMock,
+    mock_security_manager: MagicMock,
+    mock_get_template_processor: MagicMock,
+    error: Exception,
+) -> None:
+    """A template that doesn't render gives a PARSE finding, not an error."""
+    processor = mock_get_template_processor.return_value
+    processor.process_template.side_effect = error
+
+    result = _run(
+        mock_db,
+        sql="SELECT * FROM a, {{ missing }}",
+        template_params={"table": "t"},
+    )
+
+    assert result["level"] == "info"
+    assert result["statement_count"] == 0
+    assert _rule_ids(result) == ["PARSE"]
+    assert result["findings"][0]["message"] == (
+        "The query template could not be rendered, so it was not analyzed."
+    )
+    assert result["findings"][0]["detail"] == {"error": str(error)}
+
+
 def test_schema_accepts_full_payload() -> None:
     """The request schema loads every documented field."""
     payload = {

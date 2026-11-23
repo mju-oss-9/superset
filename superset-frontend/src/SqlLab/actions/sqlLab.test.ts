@@ -2129,6 +2129,30 @@ test('analyzeQuery resolves to undefined instead of rejecting when the request f
   expect(dispatched[1].error).not.toHaveLength(0);
 });
 
+test.each([
+  ['an empty body', {}],
+  ['a result without findings', { result: { level: 'danger' } }],
+  ['findings that are not a list', { result: { level: 'info', findings: 3 } }],
+])('analyzeQuery treats %s as a failed analysis', async (_, response) => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(analyzeEndpoint, response, { name: analyzeEndpoint });
+  const store = mockStore(analysisState);
+
+  const result = await store.dispatch(
+    actions.analyzeQuery(analyzedQueryEditor),
+  );
+
+  expect(result).toBeUndefined();
+  expect(store.getActions().map(action => action.type)).toEqual([
+    actions.QUERY_ANALYSIS_STARTED,
+    actions.QUERY_ANALYSIS_FAILED,
+  ]);
+  expect(store.getActions()[1].error).toBe(
+    'Unexpected response from the query analysis',
+  );
+});
+
 test('setQueryAnalysisSettings stores the settings in the browser', () => {
   const settings = {
     enabled: true,

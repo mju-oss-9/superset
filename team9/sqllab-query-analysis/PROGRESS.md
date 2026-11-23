@@ -1,5 +1,5 @@
 # 진행 상황
-마지막 갱신: 2026-11-24 04:50 KST
+마지막 갱신: 2026-11-24 03:20 KST (이전 갱신 시각들은 추정으로 적어 실제보다 늦게 적혀 있었다. 작업 시작은 01:50)
 
 ## 체크리스트
 - [x] 0단계 환경 확인과 준비
@@ -8,13 +8,13 @@
 - [x] 3단계 프론트엔드 연결과 배너 (Jest 통과, 대상 파일 타입 검사 오류 0)
 - [x] 4단계 Run 가로채기와 확인 모달 (Jest 14개 스위트 237개 통과)
 - [x] 5단계 설정 모달 (Jest 15개 스위트 254개 통과)
-- [ ] 6단계 품질 점검
+- [x] 6단계 품질 점검 (전체 재실행, 린트, mypy, 독립 검토 반영)
 - [ ] 7단계 (선택) 브라우저 자동 확인
 - [ ] 8단계 마무리 문서
 
 ## 지금 하는 일 / 다음에 할 일
-- 지금: 6단계 품질 점검 (전체 재실행, 린트, diff 검토, 실제 호출 재확인)
-- 다음: 7단계 브라우저 자동 확인(선택) → 8단계 문서
+- 지금: 7단계 브라우저 자동 확인 (Playwright 공식 이미지, 일회성 컨테이너)
+- 다음: 8단계 문서
 
 ## 결정 사항 (무엇을, 왜)
 - **examples 역할/DB를 직접 만들었다.** `db-light` 볼륨에 `examples` 역할과 DB가 없어서 `superset-init-light`가 `Exited (1)`로 죽어 있었다(백엔드는 `Created` 상태로 한 번도 뜨지 못함). 원인은 저장소의 `docker/docker-entrypoint-initdb.d/examples-init.sh`가 `psql`을 DB 이름 없이 불러 기본 DB `superset`에 붙으려 하는데, light 구성의 DB 이름은 `superset_light`라서 최초 초기화 때 실패한 것. 볼륨을 지우지 않고, 같은 스크립트를 `PGDATABASE=superset_light`로 한 번 실행해 역할과 DB만 추가했다. 그 뒤 `up -d`로 초기화가 `Exited (0)`으로 끝났다.
@@ -28,7 +28,7 @@
 - **요청의 `rules`는 서버 기본값 위에 규칙별·키별로 덮어쓴다.** `{"R1": {"enabled": false}}`만 보내면 R1의 수준과 나머지 규칙은 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES` 값을 그대로 쓴다.
 - **DB 접근 권한 확인은 `estimate`와 같은 호출을 썼고, 그 호출은 6.1.0에서 실제로는 거부하지 않는다.** `security_manager.raise_for_access(database=...)`는 `table`·`query`·`sql` 없이 DB만 넘기면 어떤 분기에도 걸리지 않고 그냥 끝난다(`superset/security/manager.py` 2484행 `if database and table or query:`). 즉 기존 `QueryEstimationCommand.validate()`의 접근 확인도 사실상 동작하지 않는다(상위 코드의 문제, 이번 범위 밖이라 고치지 않음). 분석은 DB에 아무것도 보내지 않는 정적 검사이고 결과는 사용자가 보낸 SQL에만 의존하므로 설계대로 같은 호출을 그대로 썼다. 실제 관문은 `can_read on SQLLab` 권한과 DB 존재 여부(없으면 404)다. 통합 테스트로 확인: Gamma+sql_lab 사용자는 200, SQLLab 권한이 없는 사용자는 403.
 - **Jinja는 `estimate`와 똑같이 `template_params`가 있을 때만 렌더링한다.** 파라미터 없이 `{% if %}` 같은 Jinja 블록을 쓴 쿼리는 파싱에 실패해 "분석 불가(PARSE)" 정보 항목이 나온다.
-- **프론트엔드 테스트와 타입 검사는 개발 서버 없이 일회성 컨테이너로 돌린다.** 백엔드가 떠 있는 상태에서 프론트 파일을 고치면 개발 서버의 타입 재검사가 메모리를 넘겨 `superset-node-light`가 또 OOM으로 죽었다(03:05). 그래서 작업 중에는 개발 서버를 내려 두고, Jest와 `tsc`를 `docker compose run --rm --no-deps superset-node-light ...`로 실행한다. 개발 서버는 브라우저 확인 때만 "환경 메모"의 순서로 올린다.
+- **프론트엔드 테스트와 타입 검사는 개발 서버 없이 일회성 컨테이너로 돌린다.** 백엔드가 떠 있는 상태에서 프론트 파일을 고치면 개발 서버의 타입 재검사가 메모리를 넘겨 `superset-node-light`가 또 OOM으로 죽었다. 그래서 작업 중에는 개발 서버를 내려 두고, Jest와 `tsc`를 `docker compose run --rm --no-deps superset-node-light ...`로 실행한다. 개발 서버는 브라우저 확인 때만 "환경 메모"의 순서로 올린다.
 - **전체 타입 검사 대신 "바뀐 파일만" 타입 검사.** 지시서가 `npm run type`(전체)을 금지했고 개발 서버의 검사기는 메모리 때문에 못 쓰므로, 바뀐 파일과 그 테스트만 `include`한 임시 tsconfig를 Git이 무시하는 `superset-frontend/node_modules/.cache/team9-tsc/tsconfig.json`에 두고 `tsc -p`로 돌린다. 의존하는 파일까지 4,789개를 10초, 1.3GB로 검사한다. 개발 서버 검사와 달리 테스트 파일도 검사한다.
 - **분석 결과가 없을 때 수동 분석 버튼은 토스트로 알린다.** 설계상 findings가 없으면 배너를 띄우지 않는데, 그러면 "분석" 버튼을 눌러도 아무 반응이 없어 보인다. 버튼으로 분석했을 때만 "No issues were found in the query." 성공 토스트를 띄운다.
 - **분석 요청이 실패하면 배너 자리에 정보 수준으로 "The query could not be analyzed: …"를 보여 준다.** 조용히 넘어가면 보호 기능이 꺼진 줄 모르기 때문. 실행은 막지 않는다.
@@ -44,6 +44,16 @@
 - **설정은 "Save"를 눌러야 적용·저장된다.** "Restore defaults"도 화면 값만 기본으로 돌리고, Save를 눌러야 저장된다. Cancel이나 닫기는 바꾼 값을 버린다.
 - **확인 기준 선택지는 세 가지만 뒀다**(위험 이상 / 주의 이상 / 묻지 않음). 타입은 `'info'`도 허용하지만 지시서의 세 가지만 화면에 낸다.
 - **라디오 그룹마다 `name`을 명시했다.** 이름이 겹치면 브라우저가 한 그룹으로 취급해 서로 선택을 해제한다(테스트 환경에서 실제로 발생).
+- **mypy는 일회성 컨테이너에 임시로 설치해 돌렸다.** 백엔드 이미지에 mypy가 없다. `run --rm` 컨테이너 안에서만 `uv pip install mypy==1.15.0 types-...`(pre-commit 설정과 같은 버전·스텁)를 하고 검사했다. 컨테이너가 지워지면 같이 사라지고 호스트에는 아무것도 설치하지 않았다. 결과: pre-commit과 같은 조건(별도 venv에 mypy와 스텁만 설치)에서 바꾼 Python 7개 파일 모두 오류 0. 앱 환경(서드파티 타입이 보이는 조건)에서는 `superset/sqllab/api.py`에 오류 11건이 나오는데 10건은 6.1.0 원본에도 있고, 1건은 기존 엔드포인트가 모두 쓰는 `event_logger.log_this_with_context` 패턴을 내 엔드포인트도 쓴 것이다.
+- **독립 검토(서브에이전트)를 받고 다음을 고쳤다.**
+  - R5: `UPDATE a JOIN b ON a.id = b.id SET ...`, `DELETE a FROM a JOIN b ON ...`처럼 WHERE는 없지만 JOIN 조건으로 걸러지는 문장은 제외(위험 오탐이었다). JOIN 조건이 서브쿼리 안에만 있으면 그대로 걸린다.
+  - R1: 열이 어느 테이블 것인지 판단할 때 `e.payload.user_id` 같은 구조체 필드(sqlglot은 `payload`를 테이블로, `e`를 스키마로 파싱)와, 이름이 같은 테이블 둘(`s1.t`, `s2.t`)을 처리. 쿼리의 소스 이름과 맞춰 보고, 알 수 없으면 "연결 있음" 쪽으로 판단.
+  - Jinja 렌더링이 실패하면(정의 안 된 변수, 파라미터 이름이 `sql`인 경우 등) 500 대신 PARSE 정보 항목("The query template could not be rendered…")을 돌려준다.
+  - 분석 응답이 깨져 있으면(`result`나 `findings`가 없음) 실패로 처리하고 실행은 진행한다. `runQueryWithAnalysis()`에도 try/catch를 둬서 어떤 예외가 나도 실행으로 넘어간다.
+  - Run을 연타하면 분석이 끝나기 전 두 번째 클릭이 쿼리를 한 번 더 실행하던 문제. 분석 대기 중에는 Run을 무시한다(`useRef` 플래그).
+  - 확인 모달이 닫히는 애니메이션 동안 목록이 비던 문제. 열림 여부(`isConfirmOpen`)와 내용(`pendingRun`)을 분리했다.
+- **검토에서 나왔지만 고치지 않은 것** (REPORT의 "알려진 문제"에 옮겨 적는다): 서버 설정 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`가 SQL Lab 화면에는 반영되지 않는 점(화면이 항상 5개 규칙을 다 보내므로. 고치려면 설계 범위 밖인 `superset/views/base.py`를 건드려야 한다), 명시적 CROSS JOIN을 항상 위험으로 보는 점(설계 그대로), SQL을 고쳐도 배너가 남는 점, R1이 "연결이 하나라도 있는가"만 보는 점.
+- **배너를 압축형으로 바꿨다.** 실제 브라우저에서 보니 antd의 설명형 Alert는 항목 3개일 때 약 160px를 차지해 편집기(기본 약 180px)가 거의 사라졌다. 제목 한 줄 + 목록(최대 3줄, 넘으면 스크롤)으로 줄였다.
 
 ## 설계와 달라진 점
 규칙 엔진 (`superset/sql/analyze.py`). 컨테이너에서 sqlglot 28.10.0 AST를 직접 찍어 보고 정했다.
@@ -59,6 +69,7 @@
 - **`QueryRule.default_enabled`, `RuleSetting`(TypedDict), `PARSE_RULE_ID` 추가.** R4의 "기본 끔"을 표현하고 설정 타입을 명시하려고.
 - **규칙 하나가 예외를 내도 분석은 계속한다.** `analyze_script`가 규칙별로 예외를 잡아 로그만 남기고 넘어간다("분석 실패가 실행을 막지 않는다" 원칙).
 - Kusto KQL처럼 sqlglot으로 파싱하지 않는 엔진은 규칙을 적용하지 않고 findings 없음으로 돌려준다.
+- **`analysis_unavailable(message, error)` 추가.** 파싱 실패와 템플릿 렌더링 실패가 같은 모양의 PARSE 결과를 만들도록.
 
 API
 
@@ -100,6 +111,8 @@ API
 - **프론트엔드 타입 검사 (바뀐 파일만)**:
   `docker compose -f docker-compose-light.yml run --rm --no-deps superset-node-light sh -c "cd /app/superset-frontend && NODE_OPTIONS=--max-old-space-size=4096 npx tsc -p node_modules/.cache/team9-tsc/tsconfig.json"`
 - **프론트엔드 린트**: 위와 같은 `run --rm --no-deps` 안에서 `npx prettier --write <파일> && npx oxlint --config oxlint.json <파일>`. oxlint 경고 21건은 모두 기존 코드의 것(내가 추가한 줄에는 없음), 오류 0.
+- **mypy (일회성 컨테이너, 동작 확인됨)**:
+  `docker compose -f docker-compose-light.yml run --rm --no-deps --entrypoint sh superset-light -c "cd /app && uv venv -q /tmp/mypyenv && uv pip install -q --python /tmp/mypyenv/bin/python mypy==1.15.0 types-cachetools types-simplejson types-python-dateutil types-requests types-redis==4.6.0.4 types-pytz types-croniter types-PyYAML types-setuptools types-paramiko types-Markdown && /tmp/mypyenv/bin/mypy --check-untyped-defs <파일들>"`
 - **프론트 컨테이너가 OOM으로 죽었을 때 살리는 순서** (`docker inspect superset-superset-node-light-1 --format '{{.State.OOMKilled}}'`가 true):
   1. `docker compose -f docker-compose-light.yml stop superset-light`
   2. `docker compose -f docker-compose-light.yml up -d --no-deps superset-node-light`

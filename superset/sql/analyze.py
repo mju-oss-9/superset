@@ -18,10 +18,10 @@
 Static analysis of SQL Lab queries.
 
 A script is split into statements and every enabled rule is applied to each
-statement. Rules inspect the sqlglot AST only, so nothing is sent to the
-analytical database. Each match is reported as a ``Finding`` with one of three
-levels (info < warning < danger); the level of the whole script is the highest
-level among its findings.
+statement. Rules inspect the sqlglot AST only, so the analysis itself sends
+nothing to the analytical database. Each match is reported as a ``Finding``
+with one of three levels (info < warning < danger); the level of the whole
+script is the highest level among its findings.
 """
 
 from __future__ import annotations
@@ -32,11 +32,11 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
-from typing import Any, TypedDict
+from typing import Any, cast, TypedDict
 
 from flask_babel import gettext as __
 from sqlglot import exp
-from sqlglot.dialects.dialect import Dialect
+from sqlglot.dialects.dialect import Dialect, DialectType
 
 from superset.exceptions import SupersetParseError
 from superset.sql.parse import SQLGLOT_DIALECTS, SQLScript, SQLStatement
@@ -179,6 +179,40 @@ def _source_name(source: exp.Expression) -> str:
     return source.alias_or_name or "(subquery)"
 
 
+def _unique_nodes(nodes: list[exp.Expression]) -> list[exp.Expression]:
+    """
+    Remove repeated nodes (the same object) while keeping the original order.
+    """
+    seen: set[int] = set()
+    unique = []
+    for node in nodes:
+        if id(node) not in seen:
+            seen.add(id(node))
+            unique.append(node)
+    return unique
+
+
+def _enclosing_query(join: exp.Join) -> exp.Expression | None:
+    """
+    Return the closest query that owns the join and its ``WHERE`` clause.
+    """
+    node = join.parent
+    while node is not None and not isinstance(
+        node, (exp.Select, exp.Update, exp.Delete)
+    ):
+        node = node.parent
+    return node
+
+
+def _own_joins(query: exp.Expression) -> list[exp.Join]:
+    """
+    Return the joins of a query, leaving out the joins of nested subqueries.
+    """
+    return [
+        join for join in query.find_all(exp.Join) if _enclosing_query(join) is query
+    ]
+
+
 def _unique(names: list[str]) -> list[str]:
     """
     Remove duplicates while keeping the original order.
@@ -196,7 +230,9 @@ def _comma_join_parsed_as_cross(engine: str) -> bool:
     as ``FROM a CROSS JOIN b``, so an explicit ``CROSS JOIN`` can't be told
     apart from a comma join in those dialects.
     """
-    parser = Dialect.get_or_raise(SQLGLOT_DIALECTS.get(engine)).parser_class
+    # the mapping mixes `Dialects` members and dialect classes
+    dialect = cast(DialectType, SQLGLOT_DIALECTS.get(engine))
+    parser = Dialect.get_or_raise(dialect).parser_class
     return bool(getattr(parser, "JOINS_HAVE_EQUAL_PRECEDENCE", False))
 
 
@@ -298,18 +334,6 @@ class CartesianJoinRule(QueryRule):
         return isinstance(target, (exp.Subquery, exp.Values))
 
     @staticmethod
-    def _enclosing_query(join: exp.Join) -> exp.Expression | None:
-        """
-        Return the closest query that owns the join and its ``WHERE`` clause.
-        """
-        node = join.parent
-        while node is not None and not isinstance(
-            node, (exp.Select, exp.Update, exp.Delete)
-        ):
-            node = node.parent
-        return node
-
-    @staticmethod
     def _preceding_sources(join: exp.Join) -> list[exp.Expression]:
         """
         Return the sources on the left side of the join, in order.
@@ -337,11 +361,7 @@ class CartesianJoinRule(QueryRule):
         clauses of its own joins. Nested subqueries are not searched.
         """
         clauses = [query.args.get("where")]
-        clauses.extend(
-            other.args.get("on")
-            for other in query.find_all(exp.Join)
-            if self._enclosing_query(other) is query
-        )
+        clauses.extend(other.args.get("on") for other in _own_joins(query))
         for clause in clauses:
             if clause is None:
                 continue
@@ -349,25 +369,69 @@ class CartesianJoinRule(QueryRule):
                 if isinstance(node, (exp.EQ, exp.NullSafeEQ)):
                     yield node
 
+    @staticmethod
+    def _source_keys(query: exp.Expression) -> list[str]:
+        """
+        Return the names that columns can use to refer to the sources of a query.
+        """
+        sources: list[exp.Expression] = []
+        if from_ := _get_from(query):
+            sources.append(from_.this)
+        if isinstance(query, (exp.Update, exp.Delete)) and query.this:
+            sources.append(query.this)
+        for join in _own_joins(query):
+            sources.append(join.this)
+            # nested join, eg, `FROM (a CROSS JOIN b)`: joins hang off the table
+            if isinstance(join.parent, exp.Table):
+                sources.append(join.parent)
+
+        keys = [source.alias_or_name.lower() for source in _unique_nodes(sources)]
+        return [key for key in keys if key]
+
+    @staticmethod
+    def _column_source(column: exp.Column, sources: set[str]) -> str:
+        """
+        Return the source a column belongs to, or "" when it can't be told.
+
+        The qualifier isn't always in the table part: a struct field such as
+        `e.payload.user_id` is parsed with `payload` as its table and `e` as its
+        schema.
+        """
+        for part in (column.table, column.db, column.catalog):
+            if part and part.lower() in sources:
+                return part.lower()
+        return ""
+
     def _is_linked(self, join: exp.Join) -> bool:
         """
         Check if an equality predicate connects the joined table to another one.
 
-        When a column has no table qualifier there is no way of telling which
-        table it belongs to, so any equality between columns counts as a link.
-        This favors missing a Cartesian product over reporting a false one.
+        When there is no way of telling which table a column belongs to (no
+        qualifier, or two sources with the same name), any equality between
+        columns counts as a link. This favors missing a Cartesian product over
+        reporting a false one.
         """
-        query = self._enclosing_query(join)
+        query = _enclosing_query(join)
         if query is None:
             return False
 
+        keys = self._source_keys(query)
+        sources = set(keys)
         joined = join.this.alias_or_name.lower()
+        ambiguous = keys.count(joined) > 1
+
         for condition in self._conditions(query):
-            left = {c.table.lower() for c in condition.this.find_all(exp.Column)}
-            right = {c.table.lower() for c in condition.expression.find_all(exp.Column)}
+            left = {
+                self._column_source(column, sources)
+                for column in condition.this.find_all(exp.Column)
+            }
+            right = {
+                self._column_source(column, sources)
+                for column in condition.expression.find_all(exp.Column)
+            }
             if not left or not right:
                 continue
-            if "" in left or "" in right:
+            if ambiguous or "" in left or "" in right:
                 return True
             if (joined in left and right - {joined}) or (
                 joined in right and left - {joined}
@@ -471,6 +535,14 @@ class UnconditionalMutationRule(QueryRule):
             if isinstance(node.parent, exp.When) or node.args.get("where"):
                 continue
 
+            # `UPDATE a JOIN b ON a.id = b.id SET ...` only changes the rows
+            # that match the join condition
+            if any(
+                join.args.get("on") or join.args.get("using")
+                for join in _own_joins(node)
+            ):
+                continue
+
             operation = "UPDATE" if isinstance(node, exp.Update) else "DELETE"
             table = _source_name(node.this) if node.this else ""
             findings.append(
@@ -544,6 +616,30 @@ def analyze_script(
     return AnalysisResult(statement_count=len(script.statements), findings=findings)
 
 
+def analysis_unavailable(message: str, error: str) -> AnalysisResult:
+    """
+    Build the result for a query that could not be analyzed.
+
+    It has a single informational ``PARSE`` finding, so the user is told why
+    there is no analysis while the query is still free to run.
+
+    :param message: What went wrong, shown to the user.
+    :param error: The underlying error, kept in the detail of the finding.
+    """
+    return AnalysisResult(
+        statement_count=0,
+        findings=[
+            Finding(
+                rule_id=PARSE_RULE_ID,
+                level=AnalysisLevel.INFO,
+                statement_index=0,
+                message=message,
+                detail={"error": error},
+            )
+        ],
+    )
+
+
 def analyze_sql(
     sql: str,
     engine: str,
@@ -562,19 +658,9 @@ def analyze_sql(
     try:
         script = SQLScript(sql, engine)
     except SupersetParseError as ex:
-        return AnalysisResult(
-            statement_count=0,
-            findings=[
-                Finding(
-                    rule_id=PARSE_RULE_ID,
-                    level=AnalysisLevel.INFO,
-                    statement_index=0,
-                    message=__(
-                        "The query could not be parsed, so it was not analyzed."
-                    ),
-                    detail={"error": str(ex)},
-                )
-            ],
+        return analysis_unavailable(
+            __("The query could not be parsed, so it was not analyzed."),
+            str(ex),
         )
 
     return analyze_script(script, rule_settings)
