@@ -178,6 +178,10 @@ export const COST_ESTIMATE_STARTED = 'COST_ESTIMATE_STARTED';
 export const COST_ESTIMATE_RETURNED = 'COST_ESTIMATE_RETURNED';
 export const COST_ESTIMATE_FAILED = 'COST_ESTIMATE_FAILED';
 
+// The analysis only parses the SQL, so it normally answers within
+// milliseconds. Past this time the query runs without waiting for it.
+export const QUERY_ANALYSIS_TIMEOUT_MS = 5000;
+
 export const QUERY_ANALYSIS_STARTED = 'QUERY_ANALYSIS_STARTED';
 export const QUERY_ANALYSIS_RETURNED = 'QUERY_ANALYSIS_RETURNED';
 export const QUERY_ANALYSIS_FAILED = 'QUERY_ANALYSIS_FAILED';
@@ -456,6 +460,9 @@ export function analyzeQuery(
       endpoint: '/api/v1/sqllab/analyze/',
       body: JSON.stringify(postPayload),
       headers: { 'Content-Type': 'application/json' },
+      // fail fast: retrying would hold back the query that waits for the result
+      fetchRetryOptions: { retries: 0 },
+      timeout: QUERY_ANALYSIS_TIMEOUT_MS,
     })
       .then(({ json }) => {
         dispatch({ type: QUERY_ANALYSIS_RETURNED, query: queryEditor, json });
@@ -672,6 +679,8 @@ export function runQueryFromSqlEditor(
     const query: Query = {
       id: nanoid(11),
       dbId: qe.dbId,
+      // `sql` is given when the query was captured before it runs (the
+      // selection may be gone by the time the query analysis has finished)
       sql: sql ?? (qe.selectedText || qe.sql),
       sqlEditorId: qe.tabViewId ?? qe.id,
       sqlEditorImmutableId: qe.immutableId,
@@ -684,7 +693,7 @@ export function runQueryFromSqlEditor(
       runAsync: database ? database.allow_run_async : false,
       ctas,
       ctas_method: ctasMethod,
-      updateTabState: !qe.selectedText,
+      updateTabState: sql === undefined ? !qe.selectedText : sql === qe.sql,
     };
     dispatch(runQuery(query));
   };

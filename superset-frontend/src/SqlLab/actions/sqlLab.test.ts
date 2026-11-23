@@ -2083,6 +2083,31 @@ test('analyzeQuery falls back to the default rules and ignores invalid template 
   expect(payload.rules.R4).toEqual({ enabled: false, level: 'info' });
 });
 
+test('analyzeQuery does not retry and gives up after a short timeout', async () => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(analyzeEndpoint, 503, { name: analyzeEndpoint });
+  const postSpy = jest.spyOn(SupersetClient, 'post');
+  const store = mockStore(analysisState);
+
+  const result = await store.dispatch(
+    actions.analyzeQuery(analyzedQueryEditor),
+  );
+
+  expect(result).toBeUndefined();
+  // a 503 is retried three times by default, which would hold back the query
+  expect(fetchMock.callHistory.calls(analyzeEndpoint)).toHaveLength(1);
+  expect(postSpy).toHaveBeenCalledWith(
+    expect.objectContaining({
+      endpoint: '/api/v1/sqllab/analyze/',
+      fetchRetryOptions: { retries: 0 },
+      timeout: actions.QUERY_ANALYSIS_TIMEOUT_MS,
+    }),
+  );
+  expect(actions.QUERY_ANALYSIS_TIMEOUT_MS).toBeLessThanOrEqual(5000);
+  postSpy.mockRestore();
+});
+
 test('analyzeQuery resolves to undefined instead of rejecting when the request fails', async () => {
   fetchMock.removeRoute(analyzeEndpoint);
   fetchMock.clearHistory();
