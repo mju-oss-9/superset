@@ -1,10 +1,10 @@
 # 진행 상황
-마지막 갱신: 2026-11-24 02:15 KST
+마지막 갱신: 2026-11-24 02:40 KST
 
 ## 체크리스트
 - [x] 0단계 환경 확인과 준비
 - [x] 1단계 백엔드 규칙 엔진 (단위 테스트 153개 통과)
-- [ ] 2단계 분석 API
+- [x] 2단계 분석 API (단위 19개, 통합 8개 통과, 실제 호출 확인)
 - [ ] 3단계 프론트엔드 연결과 배너
 - [ ] 4단계 Run 가로채기와 확인 모달
 - [ ] 5단계 설정 모달
@@ -13,8 +13,8 @@
 - [ ] 8단계 마무리 문서
 
 ## 지금 하는 일 / 다음에 할 일
-- 지금: 2단계 분석 API (스키마, 커맨드, 엔드포인트, 기능 플래그)
-- 다음: 3단계 프론트엔드 연결과 배너
+- 지금: 3단계 프론트엔드 연결과 배너 (타입, 액션, 리듀서, 버튼, 배너)
+- 다음: 4단계 Run 가로채기와 확인 모달
 
 ## 결정 사항 (무엇을, 왜)
 - **examples 역할/DB를 직접 만들었다.** `db-light` 볼륨에 `examples` 역할과 DB가 없어서 `superset-init-light`가 `Exited (1)`로 죽어 있었다(백엔드는 `Created` 상태로 한 번도 뜨지 못함). 원인은 저장소의 `docker/docker-entrypoint-initdb.d/examples-init.sh`가 `psql`을 DB 이름 없이 불러 기본 DB `superset`에 붙으려 하는데, light 구성의 DB 이름은 `superset_light`라서 최초 초기화 때 실패한 것. 볼륨을 지우지 않고, 같은 스크립트를 `PGDATABASE=superset_light`로 한 번 실행해 역할과 DB만 추가했다. 그 뒤 `up -d`로 초기화가 `Exited (0)`으로 끝났다.
@@ -23,6 +23,11 @@
 - 예전 `superset_*` 컨테이너는 이미 모두 정지 상태여서 `docker stop`을 실행할 필요가 없었다.
 
 - **프론트엔드 타입 검사는 메모리가 빠듯하다.** `superset-node-light`의 최초 타입 검사가 혼자서 약 6.8GB까지 쓴다(webpack 설정의 검사기 한도가 8GB, Docker 전체가 7.7GB). 백엔드와 같이 떠 있으면 OOM으로 컨테이너가 죽는다. 백엔드를 잠깐 내리고(`stop superset-light`) 프론트만 띄워 최초 검사를 통과시킨 뒤(이후 2.7GB로 내려감) 백엔드를 다시 올리는 순서로 해결했다. 저장소 파일(`webpack.config.js`)은 건드리지 않았다. 절차는 "환경 메모"에 있다.
+- **기능 플래그 생명주기는 `development`로 했다.** `config.py`의 `IN DEVELOPMENT` 구역에 알파벳 순서로 넣었다(`PRESTO_EXPAND_DATA` 다음). 새로 만든 실험 기능이라서.
+- **플래그가 꺼져 있으면 `/api/v1/sqllab/analyze/`는 404를 돌려준다.** "플래그가 꺼지면 기존과 완전히 같다"를 백엔드에서도 지키려고 엔드포인트 첫 줄에서 `is_feature_enabled("SQLLAB_QUERY_ANALYSIS")`를 확인한다.
+- **요청의 `rules`는 서버 기본값 위에 규칙별·키별로 덮어쓴다.** `{"R1": {"enabled": false}}`만 보내면 R1의 수준과 나머지 규칙은 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES` 값을 그대로 쓴다.
+- **DB 접근 권한 확인은 `estimate`와 같은 호출을 썼고, 그 호출은 6.1.0에서 실제로는 거부하지 않는다.** `security_manager.raise_for_access(database=...)`는 `table`·`query`·`sql` 없이 DB만 넘기면 어떤 분기에도 걸리지 않고 그냥 끝난다(`superset/security/manager.py` 2484행 `if database and table or query:`). 즉 기존 `QueryEstimationCommand.validate()`의 접근 확인도 사실상 동작하지 않는다(상위 코드의 문제, 이번 범위 밖이라 고치지 않음). 분석은 DB에 아무것도 보내지 않는 정적 검사이고 결과는 사용자가 보낸 SQL에만 의존하므로 설계대로 같은 호출을 그대로 썼다. 실제 관문은 `can_read on SQLLab` 권한과 DB 존재 여부(없으면 404)다. 통합 테스트로 확인: Gamma+sql_lab 사용자는 200, SQLLab 권한이 없는 사용자는 403.
+- **Jinja는 `estimate`와 똑같이 `template_params`가 있을 때만 렌더링한다.** 파라미터 없이 `{% if %}` 같은 Jinja 블록을 쓴 쿼리는 파싱에 실패해 "분석 불가(PARSE)" 정보 항목이 나온다.
 
 ## 설계와 달라진 점
 규칙 엔진 (`superset/sql/analyze.py`). 컨테이너에서 sqlglot 28.10.0 AST를 직접 찍어 보고 정했다.
@@ -39,6 +44,11 @@
 - **규칙 하나가 예외를 내도 분석은 계속한다.** `analyze_script`가 규칙별로 예외를 잡아 로그만 남기고 넘어간다("분석 실패가 실행을 막지 않는다" 원칙).
 - Kusto KQL처럼 sqlglot으로 파싱하지 않는 엔진은 규칙을 적용하지 않고 findings 없음으로 돌려준다.
 
+API
+
+- `AnalyzeQuerySchema`는 `EstimateQueryCostSchema`를 상속하고 `sql` 설명만 바꿨다. 규칙 설정 검증용으로 `QueryAnalysisRuleSchema`(enabled: bool, level: info|warning|danger)를 추가했다. 잘못된 수준 이름은 400.
+- 플래그가 꺼져 있으면 엔드포인트가 404를 돌려준다(설계에는 없던 동작, 위 결정 사항 참고).
+
 ## 건너뛴 것과 이유
 (아직 없음)
 
@@ -54,6 +64,11 @@
 - API 호출 방법: 컨테이너 안에서 `requests`로 `/api/v1/security/login` (JWT) → `/api/v1/security/csrf_token/` → `Authorization`, `X-CSRFToken`, `Referer` 헤더와 세션 쿠키를 같이 보낸다. `POST /api/v1/sqllab/execute/`에 `SELECT 1` → HTTP 200, `data: [{"one": 1}]` 확인.
 - 백엔드 단위 테스트: `docker compose -f docker-compose-light.yml exec -T superset-light pytest tests/unit_tests/sql/test_analyze.py -q -p no:cacheprovider`
 - ruff: `docker compose -f docker-compose-light.yml exec -T superset-light sh -c 'cd /app && ruff format <파일> && ruff check --fix <파일>'`
+- 통합 테스트(동작 확인됨, 처음 한 번은 테스트 DB 준비로 약 4분, 이후 15초): `docker compose -f docker-compose-light.yml run --rm pytest-runner pytest tests/integration_tests/sql_lab/api_tests.py -k analyze -p no:cacheprovider -q`
+- `docs/static/feature-flags.json` 갱신: 컨테이너에 `scripts/`가 없어서 스크립트를 표준 입력으로 넣어 실행했다.
+  `docker compose -f docker-compose-light.yml exec -T superset-light sh -c 'mkdir -p /tmp/ff/scripts && cat > /tmp/ff/scripts/extract_feature_flags.py && ln -sfn /app/superset /tmp/ff/superset && python /tmp/ff/scripts/extract_feature_flags.py' < scripts/extract_feature_flags.py > docs/static/feature-flags.json`
+- **분석 API 응답 시간** (컨테이너 안에서 `requests`로 각 30회, examples DB): 쉼표 조인·`SELECT *`·정상·깨진 SQL 모두 중앙값 4~5ms, 20문장 스크립트 10ms, UNION 200개짜리 긴 쿼리 32ms(p95 139ms). 코드 재시작 직후 첫 호출만 190ms. 목표 0.3초 이내.
+- 실제 호출 결과: 쉼표 조인(`SELECT * FROM bart_lines, project_management`) → `level: danger`, R1+R2+R3 / `SELECT * FROM birth_names WHERE gender = 'boy'` → `info`, R3 / `SELECT name, num FROM birth_names WHERE state = 'CA' LIMIT 10` → findings 없음, `level: null` / `database_id` 누락 → 400 / `SELECT FROM WHERE` → 200, PARSE 항목 / 없는 DB → 404.
 - **프론트 컨테이너가 OOM으로 죽었을 때 살리는 순서** (`docker inspect superset-superset-node-light-1 --format '{{.State.OOMKilled}}'`가 true):
   1. `docker compose -f docker-compose-light.yml stop superset-light`
   2. `docker compose -f docker-compose-light.yml up -d --no-deps superset-node-light`

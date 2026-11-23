@@ -27,6 +27,7 @@ from marshmallow import ValidationError
 from werkzeug.utils import secure_filename
 
 from superset import is_feature_enabled
+from superset.commands.sql_lab.analyze import QueryAnalysisCommand
 from superset.commands.sql_lab.estimate import QueryEstimationCommand
 from superset.commands.sql_lab.execute import CommandResult, ExecuteSqlCommand
 from superset.commands.sql_lab.export import SqlResultExportCommand
@@ -50,6 +51,7 @@ from superset.sqllab.exceptions import (
 from superset.sqllab.execution_context_convertor import ExecutionContextConvertor
 from superset.sqllab.query_render import SqlQueryRenderImpl
 from superset.sqllab.schemas import (
+    AnalyzeQuerySchema,
     EstimateQueryCostSchema,
     ExecutePayloadSchema,
     FormatQueryPayloadSchema,
@@ -82,6 +84,7 @@ class SqlLabRestApi(BaseSupersetApi):
 
     class_permission_name = "SQLLab"
 
+    analyze_model_schema = AnalyzeQuerySchema()
     estimate_model_schema = EstimateQueryCostSchema()
     execute_model_schema = ExecutePayloadSchema()
     format_model_schema = FormatQueryPayloadSchema()
@@ -91,6 +94,7 @@ class SqlLabRestApi(BaseSupersetApi):
     }
     openapi_spec_tag = "SQL Lab"
     openapi_spec_component_schemas = (
+        AnalyzeQuerySchema,
         EstimateQueryCostSchema,
         ExecutePayloadSchema,
         FormatQueryPayloadSchema,
@@ -190,6 +194,92 @@ class SqlLabRestApi(BaseSupersetApi):
             return self.response_400(message=error.messages)
 
         command = QueryEstimationCommand(model)
+        result = command.run()
+        return self.response(200, result=result)
+
+    @expose("/analyze/", methods=("POST",))
+    @statsd_metrics
+    @protect()
+    @permission_name("read")
+    @requires_json
+    @event_logger.log_this_with_context(
+        action=lambda self, *args, **kwargs: f"{self.__class__.__name__}.analyze_query",
+        log_to_statsd=False,
+    )
+    def analyze_query(self) -> Response:
+        """Analyze the SQL query for risky patterns before running it.
+        ---
+        post:
+          summary: Analyze the SQL query for risky patterns
+          description: >-
+            Statically checks the query against the SQL Lab analysis rules
+            (Cartesian joins, missing WHERE, SELECT *, missing LIMIT, UPDATE or
+            DELETE without WHERE). The query is not sent to the database.
+            Requires the SQLLAB_QUERY_ANALYSIS feature flag.
+          requestBody:
+            description: SQL query, params and rule settings
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/AnalyzeQuerySchema'
+          responses:
+            200:
+              description: Query analysis result
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      result:
+                        type: object
+                        properties:
+                          level:
+                            type: string
+                            nullable: true
+                            enum: [info, warning, danger]
+                            description: Highest level among the findings
+                          statement_count:
+                            type: integer
+                          findings:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                rule_id:
+                                  type: string
+                                level:
+                                  type: string
+                                  enum: [info, warning, danger]
+                                statement_index:
+                                  type: integer
+                                message:
+                                  type: string
+                                detail:
+                                  type: object
+                          explain:
+                            type: object
+                            nullable: true
+            400:
+              $ref: '#/components/responses/400'
+            401:
+              $ref: '#/components/responses/401'
+            403:
+              $ref: '#/components/responses/403'
+            404:
+              $ref: '#/components/responses/404'
+            500:
+              $ref: '#/components/responses/500'
+        """
+        if not is_feature_enabled("SQLLAB_QUERY_ANALYSIS"):
+            return self.response_404()
+
+        try:
+            model = self.analyze_model_schema.load(request.json)
+        except ValidationError as error:
+            return self.response_400(message=error.messages)
+
+        command = QueryAnalysisCommand(model)
         result = command.run()
         return self.response(200, result=result)
 
