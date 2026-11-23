@@ -1,20 +1,20 @@
 # 진행 상황
-마지막 갱신: 2026-11-24 03:20 KST (이전 갱신 시각들은 추정으로 적어 실제보다 늦게 적혀 있었다. 작업 시작은 01:50)
+마지막 갱신: 2026-11-24 03:35 KST (작업 시작 01:50. 4~5단계 때 적었던 갱신 시각은 시계를 보지 않고 어림해 실제보다 늦게 적혀 있었고, 여기서 바로잡았다)
 
 ## 체크리스트
 - [x] 0단계 환경 확인과 준비
-- [x] 1단계 백엔드 규칙 엔진 (단위 테스트 153개 통과)
-- [x] 2단계 분석 API (단위 19개, 통합 8개 통과, 실제 호출 확인)
+- [x] 1단계 백엔드 규칙 엔진 (단위 테스트 168개 통과)
+- [x] 2단계 분석 API (단위 22개, 통합 7개 통과, 실제 호출 확인)
 - [x] 3단계 프론트엔드 연결과 배너 (Jest 통과, 대상 파일 타입 검사 오류 0)
 - [x] 4단계 Run 가로채기와 확인 모달 (Jest 14개 스위트 237개 통과)
-- [x] 5단계 설정 모달 (Jest 15개 스위트 254개 통과)
+- [x] 5단계 설정 모달 (최종: Jest 17개 파일 276개 통과, 새로 쓴 것 121개)
 - [x] 6단계 품질 점검 (전체 재실행, 린트, mypy, 독립 검토 반영)
-- [ ] 7단계 (선택) 브라우저 자동 확인
-- [ ] 8단계 마무리 문서
+- [x] 7단계 (선택) 브라우저 자동 확인 (Playwright 54개 항목 통과, 화면 12장)
+- [x] 8단계 마무리 문서
 
 ## 지금 하는 일 / 다음에 할 일
-- 지금: 7단계 브라우저 자동 확인 (Playwright 공식 이미지, 일회성 컨테이너)
-- 다음: 8단계 문서
+- 모든 단계를 끝냈다. 결과와 아침에 확인할 순서는 `REPORT.md`에 있다.
+- 사용자 결정이 필요한 것 두 가지(`REPORT.md` 9절): 서버 기본 규칙을 화면에 반영할지, 명시적 CROSS JOIN을 항상 위험으로 볼지.
 
 ## 결정 사항 (무엇을, 왜)
 - **examples 역할/DB를 직접 만들었다.** `db-light` 볼륨에 `examples` 역할과 DB가 없어서 `superset-init-light`가 `Exited (1)`로 죽어 있었다(백엔드는 `Created` 상태로 한 번도 뜨지 못함). 원인은 저장소의 `docker/docker-entrypoint-initdb.d/examples-init.sh`가 `psql`을 DB 이름 없이 불러 기본 DB `superset`에 붙으려 하는데, light 구성의 DB 이름은 `superset_light`라서 최초 초기화 때 실패한 것. 볼륨을 지우지 않고, 같은 스크립트를 `PGDATABASE=superset_light`로 한 번 실행해 역할과 DB만 추가했다. 그 뒤 `up -d`로 초기화가 `Exited (0)`으로 끝났다.
@@ -87,7 +87,11 @@ API
 - **SqlEditor 통합 테스트는 새 파일 `SqlEditor/SqlEditorQueryAnalysis.test.tsx`에 뒀다.** 기존 `SqlEditor.test.tsx`는 건드리지 않았다.
 
 ## 건너뛴 것과 이유
-(아직 없음)
+- **배너 항목 클릭 시 해당 문장으로 커서 이동.** 지시서가 "어려우면 생략"으로 둔 항목. 백엔드가 문장 위치(줄 번호)를 돌려주지 않고, 편집기 핸들 등록소(`src/core/sqlLab`의 `editorHandleRegistry`)는 모듈 밖에서 조회하는 함수가 없다. 둘 다 설계 범위 밖 파일을 고쳐야 한다. 대신 문장이 여러 개면 항목에 "Statement N:"을 붙였다.
+- **`npm run test` 전체, `npm run type` 전체.** 지시서가 금지. SQL Lab 관련 파일만 지정해 돌렸다.
+- **`pre-commit run --all-files`.** 호스트에 pre-commit이 없고 훅도 설치돼 있지 않다. 훅이 하는 검사 중 ruff, mypy, prettier, oxlint, 기능 플래그 문서 동기화는 컨테이너에서 직접 했다. 프론트 타입 훅(`scripts/check-type.js`)은 돌리지 못했다.
+- **백엔드에서 플래그를 끈 화면의 캡처.** 확인은 했지만(7개 항목 통과) 캡처를 다시 찍는 과정에서 지워졌다. `11-flag-off.png`는 프론트에서 플래그를 끈 경우다.
+- **서버 기본 규칙을 화면에 반영하는 일, 명시적 CROSS JOIN 판정 완화.** 검토에서 나왔지만 각각 범위 밖 파일 수정과 설계 변경이라 하지 않았다.
 
 ## 환경 메모 (실제로 동작한 명령, examples DB 테이블)
 - 시작 시점: 브랜치 `feature/sqllab-query-analysis`, HEAD `c83fb2bb1d` (= 태그 `6.1.0`), 작업 커밋 없음.
@@ -113,6 +117,8 @@ API
 - **프론트엔드 린트**: 위와 같은 `run --rm --no-deps` 안에서 `npx prettier --write <파일> && npx oxlint --config oxlint.json <파일>`. oxlint 경고 21건은 모두 기존 코드의 것(내가 추가한 줄에는 없음), 오류 0.
 - **mypy (일회성 컨테이너, 동작 확인됨)**:
   `docker compose -f docker-compose-light.yml run --rm --no-deps --entrypoint sh superset-light -c "cd /app && uv venv -q /tmp/mypyenv && uv pip install -q --python /tmp/mypyenv/bin/python mypy==1.15.0 types-cachetools types-simplejson types-python-dateutil types-requests types-redis==4.6.0.4 types-pytz types-croniter types-PyYAML types-setuptools types-paramiko types-Markdown && /tmp/mypyenv/bin/mypy --check-untyped-defs <파일들>"`
+- **브라우저 확인 (Playwright 공식 이미지, 동작 확인됨)**: 개발 서버는 `localhost`와 `*.local` 호스트만 받는다(`webpack.config.js`의 `allowedHosts`). 컨테이너 이름으로 접속하면 "Invalid Host header"가 나오므로 `--add-host superset.local:<프론트 컨테이너 IP>`로 이름을 붙인다. 전체 명령은 `REPORT.md` 4절. 스크립트는 `browser-check/check.js`, 플래그를 서버에서 끈 상태용은 `browser-check/flagcheck.js`.
+- **기능 플래그를 켜고 끌 때**: `docker/.env-local`을 고친 뒤 `docker compose -f docker-compose-light.yml up -d --no-deps superset-light`(백엔드만 재생성, 약 1분). 그냥 `up -d`를 하면 env 파일을 같이 쓰는 컨테이너 넷이 모두 재생성되고 프론트의 타입 검사와 겹쳐 메모리가 넘친다.
 - **프론트 컨테이너가 OOM으로 죽었을 때 살리는 순서** (`docker inspect superset-superset-node-light-1 --format '{{.State.OOMKilled}}'`가 true):
   1. `docker compose -f docker-compose-light.yml stop superset-light`
   2. `docker compose -f docker-compose-light.yml up -d --no-deps superset-node-light`
