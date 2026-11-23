@@ -56,6 +56,7 @@ import {
   Button,
   Divider,
   EmptyState,
+  Icons,
   Input,
   Modal,
 } from '@superset-ui/core/components';
@@ -123,6 +124,7 @@ import EstimateQueryCostButton from '../EstimateQueryCostButton';
 import AnalyzeQueryButton from '../AnalyzeQueryButton';
 import QueryAnalysisPanel from '../QueryAnalysisPanel';
 import QueryAnalysisConfirmModal from '../QueryAnalysisConfirmModal';
+import QueryAnalysisSettingsModal from '../QueryAnalysisSettingsModal';
 import ShareSqlLabQuery from '../ShareSqlLabQuery';
 import EditorWrapper from '../EditorWrapper';
 import RunQueryActionButton from '../RunQueryActionButton';
@@ -314,6 +316,7 @@ const SqlEditor: FC<Props> = ({
   } | null>(null);
   // "Don't ask again in this tab": lasts until the page is reloaded
   const skipAnalysisConfirm = useRef(false);
+  const [showAnalysisSettings, setShowAnalysisSettings] = useState(false);
   const currentSQL = useRef<string>(queryEditor.sql);
   const showEmptyState = useMemo(
     () => !database || isEmpty(database),
@@ -956,6 +959,16 @@ const SqlEditor: FC<Props> = ({
             tooltip={t('Analyze the query for risky patterns')}
           />
         )}
+        {isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) && (
+          <Button
+            color="primary"
+            variant="text"
+            onClick={() => setShowAnalysisSettings(true)}
+            tooltip={t('Query analysis settings')}
+            icon={<Icons.SettingOutlined iconSize="m" />}
+            aria-label={t('Query analysis settings')}
+          />
+        )}
         {isFeatureEnabled(FeatureFlag.EstimateQueryCost) &&
           database?.allows_cost_estimate && (
             <EstimateQueryCostButton
@@ -1198,6 +1211,12 @@ const SqlEditor: FC<Props> = ({
         <span>{t('Name')}</span>
         <Input placeholder={createModalPlaceHolder} onChange={ctasChanged} />
       </Modal>
+      {isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) && (
+        <QueryAnalysisSettingsModal
+          show={showAnalysisSettings}
+          onHide={() => setShowAnalysisSettings(false)}
+        />
+      )}
       {isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) && (
         <QueryAnalysisConfirmModal
           show={pendingRun !== null}

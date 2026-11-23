@@ -24,13 +24,17 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from 'spec/helpers/testing-library';
 import fetchMock from 'fetch-mock';
 import reducers from 'spec/helpers/reducerIndex';
 import { setupStore } from 'src/views/store';
 import { initialState, table, defaultQueryEditor } from 'src/SqlLab/fixtures';
 import { api } from 'src/hooks/apiResources/queryApi';
-import { DEFAULT_QUERY_ANALYSIS_SETTINGS } from 'src/SqlLab/utils/queryAnalysisSettings';
+import {
+  DEFAULT_QUERY_ANALYSIS_SETTINGS,
+  QUERY_ANALYSIS_SETTINGS_KEY,
+} from 'src/SqlLab/utils/queryAnalysisSettings';
 import { queryEditorSetSelectedText } from 'src/SqlLab/actions/sqlLab';
 import type {
   QueryAnalysisFinding,
@@ -241,6 +245,7 @@ afterEach(async () => {
     currentStore?.dispatch(api.util.resetApiState());
   });
   currentStore = undefined;
+  localStorage.removeItem(QUERY_ANALYSIS_SETTINGS_KEY);
   await act(async () => {
     await new Promise(resolve => setTimeout(resolve, 0));
   });
@@ -664,4 +669,76 @@ test('the run current statement hotkey runs that statement when the feature flag
   await waitFor(() => expect(executeCalls()).toHaveLength(1));
   expect(analyzeCalls()).toHaveLength(0);
   expect(executePayload().sql).toBe(CURRENT_STATEMENT);
+});
+
+test('keeps the settings button when the analysis is turned off in the settings', async () => {
+  const { findByLabelText, queryByLabelText } = setup(
+    createStore({ ...DEFAULT_QUERY_ANALYSIS_SETTINGS, enabled: false }),
+  );
+
+  expect(await findByLabelText('Query analysis settings')).toBeInTheDocument();
+  expect(queryByLabelText('Analyze query')).not.toBeInTheDocument();
+});
+
+test('hides the settings button when the feature flag is off', async () => {
+  enableQueryAnalysis(false);
+  const { findByTestId, queryByLabelText } = setup(createStore());
+
+  expect(await findByTestId('run-query-action')).toBeInTheDocument();
+  expect(queryByLabelText('Query analysis settings')).not.toBeInTheDocument();
+});
+
+test('a rule turned off in the settings is sent with the next analysis and the query runs', async () => {
+  mockAnalysis(makeResult([cartesianJoin]));
+  const { findByLabelText, findByRole, findByTestId } = setup(createStore());
+  const runButton = await findByTestId('run-query-action');
+
+  // with the default settings the dangerous query is held back
+  fireEvent.click(runButton);
+  fireEvent.click(await findByRole('button', { name: 'Cancel' }));
+  expect(analyzePayload(0).rules.R1).toEqual({
+    enabled: true,
+    level: 'danger',
+  });
+
+  // turn R1 off, as the server would then stop reporting the Cartesian join
+  mockAnalysis(makeResult([]));
+  fireEvent.click(await findByLabelText('Query analysis settings'));
+  const r1 = within(await findByTestId('query-analysis-rule-R1'));
+  fireEvent.click(
+    r1.getByRole('switch', { name: 'Join without a join condition' }),
+  );
+  fireEvent.click(await findByRole('button', { name: 'Save' }));
+
+  await waitFor(() =>
+    expect(
+      JSON.parse(localStorage.getItem(QUERY_ANALYSIS_SETTINGS_KEY) as string)
+        .rules.R1,
+    ).toEqual({ enabled: false, level: 'danger' }),
+  );
+
+  fireEvent.click(runButton);
+
+  await waitFor(() => expect(executeCalls()).toHaveLength(1));
+  expect(analyzeCalls()).toHaveLength(2);
+  expect(analyzePayload(1).rules).toEqual({
+    ...DEFAULT_QUERY_ANALYSIS_SETTINGS.rules,
+    R1: { enabled: false, level: 'danger' },
+  });
+});
+
+test('saving the settings clears the findings that were computed with the old ones', async () => {
+  mockAnalysis(makeResult([selectStar]));
+  const { findByLabelText, findByRole, findByTestId, queryByTestId } =
+    setup(createStore());
+
+  fireEvent.click(await findByLabelText('Analyze query'));
+  expect(await findByTestId('query-analysis-panel')).toBeInTheDocument();
+
+  fireEvent.click(await findByLabelText('Query analysis settings'));
+  fireEvent.click(await findByRole('button', { name: 'Save' }));
+
+  await waitFor(() =>
+    expect(queryByTestId('query-analysis-panel')).not.toBeInTheDocument(),
+  );
 });
