@@ -251,6 +251,41 @@ def _is_aggregate_expression(expression: exp.Expression) -> bool:
     return has_aggregate
 
 
+def _find_cte(table: exp.Table) -> exp.CTE | None:
+    """
+    Return the CTE that a table name refers to, if it refers to one.
+
+    The closest ``WITH`` clause wins. Inside the body of a CTE only the CTEs
+    defined before it are searched: the name of the CTE itself and the names of
+    the ones that follow mean something else there.
+    """
+    # a qualified name is a table of that schema, never a CTE
+    if table.db or table.catalog:
+        return None
+
+    name = table.name.lower()
+    child: exp.Expression = table
+    node = table.parent
+    while node is not None:
+        visible: list[exp.CTE] = []
+        if isinstance(node, exp.With):
+            # reached from the body of one of the CTEs of this clause
+            for cte in node.expressions:
+                if cte is child:
+                    break
+                visible.append(cte)
+        else:
+            with_ = node.args.get("with_") or node.args.get("with")
+            if with_ is not None and with_ is not child:
+                visible = with_.expressions
+
+        for cte in visible:
+            if cte.alias.lower() == name:
+                return cte
+        child, node = node, node.parent
+    return None
+
+
 class QueryRule(ABC):
     """
     Base class for static analysis rules.
@@ -288,8 +323,8 @@ class CartesianJoinRule(QueryRule):
 
     Comma joins, ``JOIN`` without ``ON`` and explicit ``CROSS JOIN`` are judged
     alike in every dialect: the join is reported unless an equality predicate
-    links the joined table to another one, or the joined subquery never returns
-    more than one row.
+    links the joined table to another one, or the joined subquery or CTE never
+    returns more than one row.
     """
 
     rule_id = "R1"
@@ -352,22 +387,28 @@ class CartesianJoinRule(QueryRule):
     @staticmethod
     def _is_single_row(source: exp.Expression) -> bool:
         """
-        Check if a joined subquery never returns more than one row.
+        Check if a joined subquery or CTE never returns more than one row.
 
         That is the case when every selected column is an aggregate and there is
         no ``GROUP BY``, eg, ``(SELECT MAX(x) FROM t)``. Joining it never
-        multiplies the rows of the other side.
+        multiplies the rows of the other side. A table name is followed to the
+        CTE it refers to.
         """
-        while isinstance(source, exp.Subquery):
+        query: exp.Expression | None = source
+        while isinstance(query, (exp.Subquery, exp.Table)):
             # a parenthesized join or an `UNPIVOT` can return more rows
-            if source.args.get("joins") or source.args.get("pivots"):
+            if query.args.get("joins") or query.args.get("pivots"):
                 return False
-            source = source.this
+            if isinstance(query, exp.Table):
+                cte = _find_cte(query)
+                query = cte.this if cte else None
+            else:
+                query = query.this
 
-        if not isinstance(source, exp.Select) or source.args.get("group"):
+        if not isinstance(query, exp.Select) or query.args.get("group"):
             return False
-        return bool(source.expressions) and all(
-            _is_aggregate_expression(expression) for expression in source.expressions
+        return bool(query.expressions) and all(
+            _is_aggregate_expression(expression) for expression in query.expressions
         )
 
     @staticmethod

@@ -267,6 +267,12 @@ def test_cartesian_join_reports_each_join() -> None:
         ("SELECT a.x FROM a, (SELECT MAX(x) AS mx FROM t) m", []),
         ("SELECT a.x FROM a CROSS JOIN (SELECT MAX(x) AS mx FROM t) m", []),
         ("SELECT a.x FROM a CROSS JOIN (SELECT x FROM t) s", ["R1"]),
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m",
+            [],
+        ),
+        ("WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a, m", []),
+        ("WITH m AS (SELECT x FROM t) SELECT a.x FROM a CROSS JOIN m", ["R1"]),
     ],
 )
 def test_cartesian_join_same_criteria_in_every_dialect(
@@ -405,20 +411,14 @@ def test_cartesian_join_single_row_subquery_edge_cases() -> None:
     )
     assert [finding.detail for finding in result.findings] == [{"tables": ["b", "c"]}]
 
-    # only the joined side is checked: the first source of the FROM clause and
-    # a CTE referenced by name are not recognized as single row sources
+    # only the joined side is checked: a single row source that comes first in
+    # the FROM clause doesn't excuse the table that is joined to it
     result = analyze_sql(
         "SELECT a.x FROM (SELECT MAX(x) AS mx FROM t) m CROSS JOIN a",
         "postgresql",
         only("R1"),
     )
     assert [finding.detail for finding in result.findings] == [{"tables": ["m", "a"]}]
-    result = analyze_sql(
-        "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m",
-        "postgresql",
-        only("R1"),
-    )
-    assert [finding.detail for finding in result.findings] == [{"tables": ["a", "m"]}]
 
     # UNPIVOT turns the single row into one row per column
     result = analyze_sql(
@@ -444,6 +444,147 @@ def test_cartesian_join_single_row_subquery_edge_cases() -> None:
         only("R1"),
     )
     assert [finding.detail for finding in result.findings] == [{"tables": ["a", "m"]}]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m",
+        "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a, m",
+        "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m AS s",
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t) "
+            "SELECT a.x FROM a JOIN b ON a.id = b.id CROSS JOIN m"
+        ),
+        # the name of a CTE isn't case sensitive
+        "WITH M AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m",
+        # redundant parentheses
+        "WITH m AS ((SELECT MAX(x) AS mx FROM t)) SELECT a.x FROM a CROSS JOIN m",
+        "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN (m) s",
+        # the CTE reads from another CTE
+        (
+            "WITH u AS (SELECT x FROM t), m AS (SELECT COUNT(*) AS n FROM u) "
+            "SELECT u.x FROM u CROSS JOIN m"
+        ),
+        # joined in the body of a CTE that is defined after it
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t), "
+            "r AS (SELECT a.x FROM a CROSS JOIN m) SELECT x FROM r WHERE x > 1"
+        ),
+        # joined in a subquery of the query that defines it
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t) "
+            "SELECT x FROM (SELECT a.x FROM a CROSS JOIN m) s WHERE x > 1"
+        ),
+        # the closest definition wins
+        (
+            "WITH m AS (SELECT x FROM t) SELECT x FROM "
+            "(WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m) s "
+            "WHERE x > 1"
+        ),
+        # next to a recursive CTE
+        (
+            "WITH RECURSIVE r AS "
+            "(SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5), "
+            "m AS (SELECT MAX(n) AS mx FROM r) SELECT r.n FROM r CROSS JOIN m"
+        ),
+        # in the FROM clause of an UPDATE
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM s) "
+            "UPDATE t SET a = m.mx FROM u, m WHERE t.id = u.id"
+        ),
+    ],
+)
+def test_cartesian_join_with_single_row_cte(sql: str) -> None:
+    """
+    R1 ignores a joined CTE that always returns one row, just like a subquery.
+    """
+    assert analyze_sql(sql, "postgresql", only("R1")).findings == []
+
+
+@pytest.mark.parametrize(
+    "sql, tables",
+    [
+        # the CTE can return more than one row
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t GROUP BY k) "
+            "SELECT a.x FROM a CROSS JOIN m",
+            ["a", "m"],
+        ),
+        ("WITH m AS (SELECT k, MAX(x) AS mx FROM t) SELECT a.x FROM a, m", ["a", "m"]),
+        (
+            "WITH m AS (SELECT MAX(x) AS v FROM t UNION ALL SELECT MIN(x) FROM t) "
+            "SELECT a.x FROM a CROSS JOIN m",
+            ["a", "m"],
+        ),
+        # a CTE that selects everything from a single row CTE isn't followed
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t), n AS (SELECT * FROM m) "
+            "SELECT a.x FROM a CROSS JOIN n",
+            ["a", "n"],
+        ),
+        # a qualified name is a table of that schema, not the CTE
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t) "
+            "SELECT a.x FROM a CROSS JOIN public.m",
+            ["a", "m"],
+        ),
+        # inside its own body the name of a CTE means the real table
+        (
+            "WITH m AS (SELECT MAX(a.x) AS mx FROM a CROSS JOIN m) SELECT mx FROM m",
+            ["a", "m"],
+        ),
+        # ... and so does the name of a CTE that is defined later
+        (
+            "WITH r AS (SELECT a.x FROM a CROSS JOIN m), "
+            "m AS (SELECT MAX(x) AS mx FROM t) SELECT x FROM r WHERE x > 1",
+            ["a", "m"],
+        ),
+        # the closest definition wins
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT x FROM "
+            "(WITH m AS (SELECT x FROM t) SELECT a.x FROM a CROSS JOIN m) s "
+            "WHERE x > 1",
+            ["a", "m"],
+        ),
+        # only the joined side is checked
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM m CROSS JOIN a",
+            ["m", "a"],
+        ),
+    ],
+)
+def test_cartesian_join_with_other_cte(sql: str, tables: list[str]) -> None:
+    """
+    R1 still reports joined CTEs that aren't known to return a single row.
+    """
+    result = analyze_sql(sql, "postgresql", only("R1"))
+
+    assert [finding.detail for finding in result.findings] == [{"tables": tables}]
+
+
+def test_cartesian_join_single_row_cte_edge_cases() -> None:
+    """
+    A CTE is only visible in the statement that defines it.
+    """
+    result = analyze_sql(
+        "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT mx FROM m; "
+        "SELECT a.x FROM a CROSS JOIN m",
+        "postgresql",
+        only("R1"),
+    )
+    assert [
+        (finding.statement_index, finding.detail) for finding in result.findings
+    ] == [(1, {"tables": ["a", "m"]})]
+
+    # UNPIVOT turns the single row into one row per column
+    result = analyze_sql(
+        "WITH m AS (SELECT MAX(p) AS p, MAX(q) AS q FROM t) "
+        "SELECT a.x FROM a CROSS JOIN m UNPIVOT (v FOR k IN (p, q)) u",
+        "snowflake",
+        only("R1"),
+    )
+    assert len(result.findings) == 1
 
 
 def test_cartesian_join_in_update() -> None:
