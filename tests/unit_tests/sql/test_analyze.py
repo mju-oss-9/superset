@@ -327,6 +327,7 @@ def test_cartesian_join_with_single_row_subquery(template: str, subquery: str) -
     [
         "SELECT x FROM t",
         "SELECT * FROM t",
+        # a single row, but not an aggregate
         "SELECT 1 AS one",
         # one row per group
         "SELECT MAX(x) AS mx FROM t GROUP BY k",
@@ -353,9 +354,10 @@ def test_cartesian_join_with_single_row_subquery(template: str, subquery: str) -
         "SELECT a.x FROM a, ({subquery}) m",
     ],
 )
-def test_cartesian_join_with_multi_row_subquery(template: str, subquery: str) -> None:
+def test_cartesian_join_with_other_subquery(template: str, subquery: str) -> None:
     """
-    R1 still reports subqueries that can return more than one row.
+    R1 still reports subqueries that aren't made of aggregates only, even the
+    few that happen to return a single row.
     """
     sql = template.format(subquery=subquery)
     result = analyze_sql(sql, "postgresql", only("R1"))
