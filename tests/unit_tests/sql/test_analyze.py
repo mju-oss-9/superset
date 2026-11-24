@@ -420,6 +420,23 @@ def test_cartesian_join_single_row_subquery_edge_cases() -> None:
     )
     assert [finding.detail for finding in result.findings] == [{"tables": ["a", "m"]}]
 
+    # UNPIVOT turns the single row into one row per column
+    result = analyze_sql(
+        "SELECT a.x FROM a CROSS JOIN (SELECT MAX(p) AS p, MAX(q) AS q FROM t) "
+        "UNPIVOT (v FOR k IN (p, q)) u",
+        "snowflake",
+        only("R1"),
+    )
+    assert len(result.findings) == 1
+
+    # a parenthesized join isn't a single row source, whatever it starts with
+    result = analyze_sql(
+        "SELECT a.x FROM a CROSS JOIN ((SELECT MAX(x) AS mx FROM t) m CROSS JOIN b)",
+        "postgresql",
+        only("R1"),
+    )
+    assert len(result.findings) == 2
+
     # SQLite `MAX(a, b)` is a scalar function, so the subquery has many rows
     result = analyze_sql(
         "SELECT a.x FROM a CROSS JOIN (SELECT MAX(x, y) AS v FROM t) m",
