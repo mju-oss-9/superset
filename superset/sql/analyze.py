@@ -256,8 +256,9 @@ def _find_cte(table: exp.Table) -> exp.CTE | None:
     Return the CTE that a table name refers to, if it refers to one.
 
     The closest ``WITH`` clause wins. Inside the body of a CTE only the CTEs
-    defined before it are searched: the name of the CTE itself and the names of
-    the ones that follow mean something else there.
+    defined before it are searched. Without ``RECURSIVE`` the name of the CTE
+    itself and the names of the ones that follow mean something else there; with
+    it, not finding them only means the join is checked like a join to a table.
     """
     # a qualified name is a table of that schema, never a CTE
     if table.db or table.catalog:

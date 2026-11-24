@@ -28,12 +28,12 @@ SQL Lab에서 Run을 누르면 쿼리를 실행하기 전에 SQL을 정적으로
 
 걸리지 않는 대표 사례
 
-- R1: `FROM a, b WHERE a.id = b.id`, `a CROSS JOIN b WHERE a.id = b.id`, 한 행만 돌려주는 집계 서브쿼리와의 조인(`CROSS JOIN (SELECT max(x) FROM t) m`), `NATURAL JOIN`, `JOIN ... USING`, `LATERAL`, `UNNEST`, 테이블 함수(`generate_series` 등)
+- R1: `FROM a, b WHERE a.id = b.id`, `a CROSS JOIN b WHERE a.id = b.id`, 한 행만 돌려주는 집계 서브쿼리나 CTE와의 조인(`CROSS JOIN (SELECT max(x) FROM t) m`, `WITH m AS (SELECT max(x) FROM t) ... CROSS JOIN m`), `NATURAL JOIN`, `JOIN ... USING`, `LATERAL`, `UNNEST`, 테이블 함수(`generate_series` 등)
 - R2: `SELECT 1`처럼 FROM이 없는 쿼리
 - R3: `SELECT COUNT(*) FROM t`
 - R5: INSERT, CREATE, DROP, TRUNCATE, `MERGE ... WHEN MATCHED THEN UPDATE`, `UPDATE a JOIN b ON ... SET ...`
 
-R1의 "한 행만 돌려주는 집계 서브쿼리"는 모든 선택 열이 집계 함수이고 GROUP BY가 없는 서브쿼리다. `COALESCE(max(x), 0)`, `max(x) - min(x)`처럼 집계만으로 만든 식도 집계 열로 본다. GROUP BY가 있거나, 집계가 아닌 열이 섞여 있거나(`SELECT k, max(x)`, `SELECT max(x), 1`), 윈도 함수(`max(x) OVER ()`)면 그대로 걸린다.
+R1의 "한 행만 돌려주는 집계 서브쿼리"는 모든 선택 열이 집계 함수이고 GROUP BY가 없는 서브쿼리다. `COALESCE(max(x), 0)`, `max(x) - min(x)`처럼 집계만으로 만든 식도 집계 열로 본다. GROUP BY가 있거나, 집계가 아닌 열이 섞여 있거나(`SELECT k, max(x)`, `SELECT max(x), 1`), 윈도 함수(`max(x) OVER ()`)면 그대로 걸린다. 같은 쿼리를 CTE로 정의하고 그 이름으로 조인해도 똑같이 본다. CTE 이름은 가장 가까운 WITH 절에서 찾고, 스키마를 붙인 이름(`public.m`)은 CTE가 아니라 실제 테이블로 본다.
 
 R2·R3·R4는 가장 바깥 SELECT만 본다(UNION이면 각 가지). CTE나 서브쿼리 안쪽은 보지 않는다. R1과 R5는 CTE·서브쿼리까지 문장 전체를 본다.
 
@@ -196,7 +196,7 @@ curl -X POST http://localhost:8088/api/v1/sqllab/analyze/ \
 - EXPLAIN 연동은 구현하지 않았다. 응답의 `explain`은 항상 `null`이다.
 - 정적 분석이라 실제 행 수나 인덱스는 모른다. `SELECT * FROM t LIMIT 10`도 R2·R3에 걸린다.
 - R1은 등호 조건만 연결 조건으로 본다. `a.ts BETWEEN b.start AND b.end` 같은 범위 조인은 걸린다.
-- R1의 한 행 서브쿼리 예외는 조인 대상(JOIN이나 쉼표의 오른쪽)에 직접 쓴 서브쿼리만 본다. 같은 집계 쿼리라도 FROM의 첫 소스로 쓰거나(`FROM (SELECT max(x) FROM t) m CROSS JOIN a`) CTE로 정의해 이름으로 조인하면(`WITH m AS (SELECT max(x) FROM t) ... CROSS JOIN m`) 걸린다. `SELECT 1`이나 `LIMIT 1` 서브쿼리도 예외가 아니다.
+- R1의 한 행 예외는 조인 대상(JOIN이나 쉼표의 오른쪽)만 본다. 한 행짜리 서브쿼리나 CTE라도 FROM의 첫 소스로 쓰면(`FROM m CROSS JOIN a`) 뒤에 조인된 테이블이 걸린다. 한 행짜리 CTE를 `SELECT * FROM m`으로 다시 감싼 CTE는 따라가지 않는다. `SELECT 1`이나 `LIMIT 1` 서브쿼리도 예외가 아니다.
 - 배너는 마지막 분석 결과를 보여 준다. SQL을 고쳐도 다음 분석 전까지 그대로 남는다.
 - 화면 문구는 영어뿐이다(번역 파일은 넣지 않았다).
 - 서버 설정 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`는 `rules`를 보내지 않는 API 호출에만 적용된다. SQL Lab 화면은 항상 사용자 설정을 보내므로 이 값의 영향을 받지 않는다(5절 참고).
