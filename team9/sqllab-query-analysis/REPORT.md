@@ -1,23 +1,24 @@
 # SQL Lab 쿼리 사전 분석 — 야간 작업 결과 보고
 
 작성: 2026-11-24 03:30 KST (작업 01:50 ~ 03:30)
+갱신: 2026-11-24 09:42 KST — 아침에 받은 결정 두 가지를 반영했다(10절). 바뀐 곳은 R1 판정(백엔드만), 테스트 수, 8·9절이다. 프론트엔드 파일은 건드리지 않았다.
 
 ## 1. 한 줄 결론
 
-0~8단계를 모두 끝냈다. 기능은 `http://localhost:9001`에 켜진 상태로 떠 있고, 자동 테스트(백엔드 197개, 프론트엔드 276개 중 새로 쓴 것 121개)와 실제 브라우저 확인 54개 항목이 모두 통과했다. GitHub에는 아무것도 올리지 않았다.
+0~8단계를 모두 끝냈다. 기능은 `http://localhost:9001`에 켜진 상태로 떠 있고, 자동 테스트(백엔드 391개, 프론트엔드 276개 중 새로 쓴 것 121개)와 실제 브라우저 확인 54개 항목이 모두 통과했다. GitHub에는 아무것도 올리지 않았다.
 
 아침에 먼저 알아야 할 것 세 가지
 
 1. **Docker 메모리(7.7GB)가 빠듯하다.** 백엔드와 프론트 개발 서버가 같이 떠 있는 지금 상태에서 `superset-frontend/` 아래 파일을 고치면, 타입 재검사가 메모리를 넘겨 프론트 컨테이너가 죽는다. 고치기 전에 3절의 "프론트 파일을 고칠 때" 순서를 따른다.
 2. **플래그를 켜고 끌 때는 백엔드만 다시 만든다**(3절 명령). `up -d`만 치면 컨테이너 넷이 모두 재생성되면서 같은 메모리 문제가 난다.
-3. **서버 설정 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`는 SQL Lab 화면에 반영되지 않는다.** 설계대로 화면이 사용자 설정을 매번 다 보내기 때문이다. 고치려면 설계 범위 밖 파일을 건드려야 해서 그대로 뒀다(9절 1번, 결정이 필요하다).
+3. **서버 설정 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`는 SQL Lab 화면에 반영되지 않는다.** 이 값은 `rules`를 보내지 않는 API 호출에만 적용되고, SQL Lab 화면은 항상 사용자 설정을 보낸다. 코드는 그대로 두고 한계로 적기로 결정됐다(9절 3번).
 
 ## 2. 단계별 결과
 
 | 단계 | 상태 | 근거 |
 | --- | --- | --- |
 | 0. 환경 준비 | 완료 | 초기화가 실패해 있던 원인을 고쳐 스택을 띄움. `/api/v1/sqllab/execute/`로 `SELECT 1` 실행 확인 |
-| 1. 규칙 엔진 | 완료 | `tests/unit_tests/sql/test_analyze.py` 168개 통과 |
+| 1. 규칙 엔진 | 완료 | `tests/unit_tests/sql/test_analyze.py` 362개 통과(밤에는 168개, R1 완화 때 194개 추가) |
 | 2. 분석 API | 완료 | 커맨드·스키마 단위 22개, 통합 7개 통과. 실제 서버 호출로 200/400/404 확인. 응답 중앙값 4~5ms |
 | 3. 프론트 연결·배너 | 완료 | Jest 통과, 브라우저에서 배너 위치·크기 확인 |
 | 4. Run 가로채기·확인 모달 | 완료 | Jest 통과, 브라우저에서 취소/그래도 실행/단축키 확인 |
@@ -59,6 +60,11 @@ docker compose -f docker-compose-light.yml start superset-light
 | 4a | 톱니 → Restore defaults → Save | 원래대로 |
 | 5 | `DELETE FROM bart_lines` 를 넣고 **벌레 아이콘**(Run이 아님) | 실행하지 않고 빨간 배너만 뜬다. examples DB는 DML이 막혀 있어(`allow_dml: false`) Run anyway를 눌러도 Superset이 거부하지만, 확인은 분석 버튼으로 하는 편이 안전하다 |
 | 6 | 두 문장 `SELECT 1;` 과 3번 쿼리를 줄을 바꿔 넣고, 둘째 줄에 커서를 두고 Ctrl+Shift+Enter | 둘째 문장만 분석되고 모달이 뜬다. Run anyway를 누르면 둘째 문장만 실행된다 |
+| 7 | `SELECT b.name FROM bart_lines b CROSS JOIN project_management p WHERE b.name = p.project` 를 넣고 Run | 배너 없음, 바로 실행(CROSS JOIN이지만 WHERE가 두 테이블을 잇는다) |
+| 8 | `SELECT name, num, m.mx FROM birth_names CROSS JOIN (SELECT max(num) AS mx FROM birth_names) m WHERE state = 'CA' LIMIT 10` 을 넣고 Run | 배너 없음, 바로 실행(조인 대상이 한 행짜리 집계 서브쿼리) |
+| 8a | 8번의 서브쿼리 끝에 `GROUP BY state` 를 붙이고 Run | 빨간 배너 + 모달(서브쿼리가 여러 행) |
+
+7·8·8a는 API 호출로만 확인했고 브라우저에서는 해 보지 않았다(프론트엔드는 바뀌지 않았다).
 
 ### 플래그를 끄고 기존과 같은지 보기
 
@@ -80,14 +86,16 @@ docker compose -f docker-compose-light.yml up -d --no-deps superset-light
 
 | 대상 | 명령 | 결과 |
 | --- | --- | --- |
-| 규칙 엔진 | `docker compose -f docker-compose-light.yml exec -T superset-light pytest tests/unit_tests/sql/test_analyze.py -q -p no:cacheprovider` | 168 통과 |
+| 규칙 엔진 | `docker compose -f docker-compose-light.yml exec -T superset-light pytest tests/unit_tests/sql/test_analyze.py -q -p no:cacheprovider` | 362 통과 |
 | 커맨드·스키마 | 같은 방식으로 `tests/unit_tests/commands/sql_lab/test_analyze.py` | 22 통과 |
 | 기존 파서 테스트(회귀 확인) | 같은 방식으로 `tests/unit_tests/sql/parse_tests.py` | 489 통과 |
-| API 통합 | `docker compose -f docker-compose-light.yml run --rm pytest-runner pytest tests/integration_tests/sql_lab/api_tests.py -k analyze -p no:cacheprovider -q` | 7 통과 (`-k "analyze or estimate or format_sql or access_denied"`로는 13 통과) |
+| API 통합 | `docker compose -f docker-compose-light.yml run --rm pytest-runner pytest tests/integration_tests/sql_lab/api_tests.py -k analyze -p no:cacheprovider -q` | 7 통과 (`-k "analyze or estimate or format_sql or access_denied"`로는 13 통과, `-k` 없이 파일 전체는 23 통과) |
 | 프론트엔드 Jest | `docker compose -f docker-compose-light.yml run --rm --no-deps superset-node-light sh -c "cd /app/superset-frontend && npx cross-env NODE_ENV=test jest --maxWorkers=1 src/SqlLab/middlewares src/SqlLab/reducers src/SqlLab/actions src/SqlLab/utils src/SqlLab/components/AnalyzeQueryButton src/SqlLab/components/QueryAnalysisPanel src/SqlLab/components/QueryAnalysisConfirmModal src/SqlLab/components/QueryAnalysisSettingsModal src/SqlLab/components/SqlEditor/ src/SqlLab/components/EstimateQueryCostButton src/SqlLab/components/RunQueryActionButton src/SqlLab/components/SqlEditorTopBar"` | 17개 파일, 276 통과, 1 건너뜀(기존에 건너뛰게 돼 있던 테스트). 이 중 새로 쓴 테스트가 121개 |
 | 프론트엔드 타입 | 개발 서버의 전체 검사 | `No typescript errors found.` (테스트 파일은 이 검사에서 제외된다) |
 | 프론트엔드 타입(테스트 포함) | 바뀐 파일만 넣은 임시 tsconfig로 `tsc -p` (`PROGRESS.md` 환경 메모) | 오류 0 |
-| 실제 브라우저 | 아래 명령 | 54개 항목 통과 |
+| 실제 브라우저 | 아래 명령 | 54개 항목 통과 (R1 완화 전의 결과다. 완화 뒤에는 다시 돌리지 않았다) |
+
+백엔드 행의 숫자는 R1 완화(10절) 뒤에 다시 돌린 결과다. 프론트엔드 행은 밤의 결과 그대로이며, 프론트엔드 파일이 바뀌지 않아 다시 돌리지 않았다.
 
 브라우저 확인 명령 (Playwright 공식 이미지, 일회성 컨테이너. 개발 서버가 `localhost`와 `*.local` 호스트만 받아서 `superset.local` 이름을 붙여 접속한다)
 
@@ -128,16 +136,20 @@ docker run --rm --network superset_default --add-host "superset.local:$IP" \
 - **작은 화면.** 1440×900에서만 확인했다. 이 크기에서 편집기 높이는 배너가 없을 때 약 180px, 항목 1개짜리 배너가 뜨면 111px, 3개짜리면 약 70px이다. 더 작은 화면에서는 편집기와 결과 창 사이 경계를 끌어내려야 할 수 있다.
 - 다크 테마, Chrome 외 브라우저, macOS의 Cmd 단축키(리눅스 헤드리스 Chromium의 Ctrl 조합으로만 확인).
 - 탭을 여러 개 열었을 때 탭별로 결과와 "다시 묻지 않기"가 따로 유지되는지. 코드와 Jest로는 확인했지만 브라우저에서는 탭 하나로만 했다.
-- PostgreSQL 외의 DB에 실제로 연결한 상태. 방언별 판정은 단위 테스트(postgresql, mysql, sqlite, mssql, trino, bigquery, clickhouse)로만 확인했다.
+- PostgreSQL 외의 DB에 실제로 연결한 상태. 방언별 판정은 단위 테스트(postgresql, mysql, sqlite, mssql, trino, snowflake, bigquery, clickhouse, databricks, hive, spark)로만 확인했다.
 - 비동기 실행(`allow_run_async`)을 켠 DB, Jinja 템플릿을 켠 환경(`ENABLE_TEMPLATE_PROCESSING`이 이 환경에서는 꺼져 있다).
 - 백엔드에서 플래그를 끈 화면은 밤에 한 번 확인했지만 그 캡처는 남아 있지 않다(`11-flag-off.png`는 프론트에서 플래그를 끈 경우다).
 
 ## 6. 커밋 목록
 
-`git log --oneline 6.1.0..HEAD` (마지막 문서 커밋 포함 8개, 모두 로컬)
+`git log --oneline 6.1.0..HEAD` (마지막 문서 커밋 포함 12개, 모두 로컬)
 
 ```
-(문서 커밋)  docs(sqllab): add query analysis docs and report
+(이 갱신)   docs(sqllab): record the query analysis rule decisions
+59f2717f1c test(sqllab): cover UNPIVOT and nested joins in the single row check
+ba7110a659 test(sqllab): name the Cartesian join subquery test accurately
+c30a56172f fix(sqllab): relax the Cartesian join rule
+9c618e2567 docs(sqllab): add query analysis docs and report
 aa9b2fecba chore(sqllab): lint and review fixes
 cef7776313 feat(sqllab): add query analysis settings
 dd19ce9746 feat(sqllab): confirm before running risky queries
@@ -179,7 +191,8 @@ Git 밖에서 바뀐 것
 
 규칙
 
-- **쉼표 조인이 CROSS로 파싱되는 방언이 있다.** SQLite·BigQuery·ClickHouse·Databricks·Hive·Spark에서는 sqlglot이 `FROM a, b`와 `a CROSS JOIN b`를 똑같은 구문 트리로 만든다. 설계대로 "CROSS면 바로 위험"으로 하면 이 방언들에서 `FROM a, b WHERE a.id = b.id`가 위험으로 잘못 걸린다. 그래서 이 여섯 방언에서는 CROSS도 WHERE 연결 조건을 확인한다. PostgreSQL·MySQL 등은 설계 그대로다.
+- **명시적 `CROSS JOIN`을 쉼표 조인과 같은 기준으로 판정한다(2026-11-24 결정).** 설계는 "CROSS면 바로 해당"이었다. 지금은 쉼표 조인, ON 없는 JOIN, CROSS JOIN 모두 "두 테이블을 잇는 등호 조건이 없을 때"만 걸리고, 모든 방언에서 기준이 같다. `a CROSS JOIN b WHERE a.id = b.id`는 걸리지 않고, `a CROSS JOIN b`나 `a CROSS JOIN b WHERE a.x = 1`은 걸린다. 밤의 구현은 sqlglot이 쉼표 조인과 CROSS JOIN을 같은 구문 트리로 만드는 여섯 방언(SQLite·BigQuery·ClickHouse·Databricks·Hive·Spark)에서만 이렇게 하고 나머지는 설계대로였는데, 그 방언별 분기를 없앴다.
+- **한 행만 돌려주는 집계 서브쿼리와의 조인은 걸리지 않는다(2026-11-24 결정, 설계에 없던 예외).** 조인 대상이 "모든 선택 열이 집계 함수이고 GROUP BY가 없는 서브쿼리"면 R1에서 뺀다. 예: `CROSS JOIN (SELECT max(x) FROM t) m`. `COALESCE(max(x), 0)`, `max(x) - min(x)`처럼 집계만으로 만든 식도 집계 열로 본다. 조인 대상에 직접 쓴 서브쿼리만 보며, 같은 쿼리를 CTE로 정의해 이름으로 조인하거나 FROM의 첫 소스로 쓰면 여전히 걸린다(9절 5번).
 - **R1의 연결 조건을 조금 넓게 본다.** `CAST(a.id AS TEXT) = b.code`처럼 열을 식으로 감싼 등호, `IS NOT DISTINCT FROM`, 같은 SELECT 안 다른 JOIN의 ON 절에 있는 등호도 연결로 인정한다. 구조체 필드(`e.payload.user_id`)와 이름이 같은 테이블도 처리한다. 모두 위험 오탐을 줄이는 방향이다.
 - **R1 제외 대상을 늘렸다.** LATERAL·UNNEST 외에 테이블 함수, ClickHouse `ARRAY JOIN`, T-SQL `CROSS APPLY`, ASOF 조인.
 - **R5는 JOIN 조건으로 걸러지는 UPDATE/DELETE를 제외한다**(`UPDATE a JOIN b ON a.id = b.id SET ...`). 독립 검토에서 나온 위험 오탐이었다. `MERGE`의 UPDATE도 제외한다.
@@ -205,22 +218,75 @@ API
 
 ## 9. 알려진 문제와 남은 일
 
-결정이 필요한 것
+결정된 것 (2026-11-24 아침, 내용은 10절)
 
-1. **서버 기본 규칙이 SQL Lab 화면에 반영되지 않는다.** 관리자가 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`에서 R4를 켜도, 화면이 자체 기본값으로 다섯 규칙을 모두 보내기 때문에 바뀌지 않는다. 고치려면 `superset/views/base.py`의 `FRONTEND_CONF_KEYS`에 이 설정을 넣어 화면이 서버 기본값을 받게 해야 하는데, 지시서가 금지한 "2절에 없는 폴더"라서 하지 않았다. 한 줄 추가와 프론트 기본값 로직 변경으로 30분 정도의 일이다. 그대로 두려면 보고서에 "서버 기본값은 API 직접 호출에만 적용"이라고 적는 편이 정확하다.
-2. **명시적 CROSS JOIN을 항상 위험으로 볼 것인가.** 설계대로 했지만, 독립 검토는 `CROSS JOIN (SELECT max(x) ...) m` 같은 흔하고 안전한 쿼리에도 매번 모달이 뜬다고 지적했다. 쉼표 조인처럼 WHERE 연결 조건을 확인하게 하거나 수준을 주의로 낮추는 방법이 있다.
+1. 서버 기본 규칙: 코드는 고치지 않고 한계로 적는다(아래 3번).
+2. 명시적 CROSS JOIN: 쉼표 조인과 같은 기준으로 완화하고, 한 행짜리 집계 서브쿼리와의 조인은 제외한다. 반영했다(8절 규칙의 첫 두 항목).
 
 알려진 한계
 
-3. R1은 "연결 조건이 하나라도 있는가"만 본다. `FROM a, b, c, d WHERE a.id = b.id AND c.id = d.id`(두 덩어리가 서로 이어지지 않음)는 놓친다. 범위 조건(`a.ts BETWEEN b.s AND b.e`)만 있는 조인은 위험으로 걸린다.
-4. SQL을 고쳐도 배너는 다음 분석 전까지 이전 결과를 보여 준다. 배너를 닫는 버튼은 없고 접기만 된다.
-5. Jinja 템플릿은 `template_params`가 있을 때만 렌더링한다(`estimate`와 같은 방식). 파라미터 없이 `{% if %}`를 쓴 쿼리는 "분석 불가"로 나온다. 파라미터가 있으면 템플릿 매크로가 DB를 조회할 수 있다.
-6. 배너 항목 클릭으로 커서 이동은 없다(2절).
-7. `with_explain`은 받기만 하고 무시한다. EXPLAIN 연동은 범위 밖이다.
-8. 화면 문구는 영어뿐이다.
+3. **`SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`는 `rules`를 보내지 않는 API 호출에만 적용되고, SQL Lab 화면은 항상 사용자 설정을 보낸다.** 관리자가 이 설정에서 R4를 켜도 SQL Lab 화면에서는 바뀌지 않는다. 화면의 기본값은 프론트엔드 코드에 따로 있다. (`rules`에 일부 규칙이나 키만 보낸 API 호출에서는 빠진 부분에 서버 기본값이 쓰인다.)
+4. R1은 "연결 조건이 하나라도 있는가"만 본다. `FROM a, b, c, d WHERE a.id = b.id AND c.id = d.id`(두 덩어리가 서로 이어지지 않음)는 놓친다. 범위 조건(`a.ts BETWEEN b.s AND b.e`)만 있는 조인은 위험으로 걸린다.
+5. R1의 한 행 서브쿼리 예외는 조인 대상(JOIN이나 쉼표의 오른쪽)에 직접 쓴 서브쿼리만 본다. 같은 집계 쿼리를 CTE로 정의해 이름으로 조인하거나(`WITH m AS (SELECT max(x) FROM t) ... CROSS JOIN m`) FROM의 첫 소스로 쓰면(`FROM (SELECT max(x) FROM t) m CROSS JOIN a`) 여전히 위험으로 걸린다. `SELECT 1`, `LIMIT 1` 서브쿼리도 예외가 아니다. sqlglot이 집계로 알지 못하는 함수(사용자 정의 집계)는 집계로 치지 않는다.
+6. SQL을 고쳐도 배너는 다음 분석 전까지 이전 결과를 보여 준다. 배너를 닫는 버튼은 없고 접기만 된다.
+7. Jinja 템플릿은 `template_params`가 있을 때만 렌더링한다(`estimate`와 같은 방식). 파라미터 없이 `{% if %}`를 쓴 쿼리는 "분석 불가"로 나온다. 파라미터가 있으면 템플릿 매크로가 DB를 조회할 수 있다.
+8. 배너 항목 클릭으로 커서 이동은 없다(2절).
+9. `with_explain`은 받기만 하고 무시한다. EXPLAIN 연동은 범위 밖이다.
+10. 화면 문구는 영어뿐이다.
 
 PR을 올리게 되면 할 일
 
-9. `pre-commit run --all-files`.
-10. `team9/` 아래 Markdown에는 ASF 라이선스 헤더가 없다. 그대로 올리면 라이선스 검사(RAT)에 걸리므로 `.rat-excludes`에 넣거나 PR에서 뺀다.
-11. `UPDATING.md`와 `docs/`의 사용자 문서는 고치지 않았다(기본이 꺼진 실험 기능이고, 지시서 범위가 `team9/` 문서였다).
+11. `pre-commit run --all-files`.
+12. `team9/` 아래 Markdown에는 ASF 라이선스 헤더가 없다. 그대로 올리면 라이선스 검사(RAT)에 걸리므로 `.rat-excludes`에 넣거나 PR에서 뺀다.
+13. `UPDATING.md`와 `docs/`의 사용자 문서는 고치지 않았다(기본이 꺼진 실험 기능이고, 지시서 범위가 `team9/` 문서였다).
+
+## 10. 아침 결정 반영 (2026-11-24)
+
+받은 결정
+
+1. 서버 기본 규칙은 코드를 고치지 않고 한계로 적는다.
+2. R1을 완화한다. `superset/sql/analyze.py`와 그 테스트만 고친다.
+   - (a) 명시적 CROSS JOIN도 쉼표 조인과 같은 기준으로, 모든 방언에서 똑같이 판정한다.
+   - (b) 조인 대상이 "모든 선택 열이 집계 함수이고 GROUP BY가 없는 서브쿼리"면 걸리지 않는다.
+
+한 일
+
+- `superset/sql/analyze.py`: R1에서 "CROSS면 바로 해당" 분기와 방언 구분(`_comma_join_parsed_as_cross`)을 없앴다. 조인 대상이 한 행짜리 집계 서브쿼리인지 보는 검사(`_is_single_row`)를 추가했다.
+- `tests/unit_tests/sql/test_analyze.py`: 168개 → 362개. 13개 엔진에서 같은 판정이 나오는지, 집계 서브쿼리 16가지가 걸리지 않는지, 예외에 해당하지 않는 서브쿼리 13가지(GROUP BY, 집계가 아닌 열, 윈도 함수, UNION 등)가 그대로 걸리는지 확인한다. 커밋은 `c30a56172f`(규칙과 테스트), `ba7110a659`(테스트 이름 정정), `59f2717f1c`(UNPIVOT·괄호 조인 확인 추가) 셋이다. 뒤의 둘은 테스트 파일만 바꿨고 테스트 개수는 그대로다.
+- 고친 파일은 이 둘과 `team9/` 문서 셋뿐이다. `superset-frontend/` 아래는 건드리지 않았다.
+
+확인한 것
+
+| 대상 | 결과 |
+| --- | --- |
+| 규칙 엔진 단위 테스트 | 362 통과 |
+| 커맨드·스키마 단위 테스트 | 22 통과 |
+| 기존 파서 테스트(회귀 확인) | 489 통과 |
+| `tests/unit_tests/sql`, `tests/unit_tests/commands/sql_lab`, `tests/unit_tests/sql_lab_test.py` 한꺼번에 | 606 통과 |
+| API 통합 테스트(`tests/integration_tests/sql_lab/api_tests.py` 전체) | 23 통과 (`-k analyze`는 7) |
+| ruff format / ruff check, mypy 1.15.0 | 고친 두 파일 통과 |
+
+떠 있는 서버(`examples` DB, PostgreSQL)에 `POST /api/v1/sqllab/analyze/`를 실제로 호출한 결과
+
+| SQL | 결과 |
+| --- | --- |
+| `SELECT * FROM bart_lines, project_management` | danger, R1·R2·R3 (전과 같음) |
+| `SELECT * FROM bart_lines CROSS JOIN project_management` | danger, R1·R2·R3 |
+| `SELECT b.name FROM bart_lines b CROSS JOIN project_management p WHERE b.name = 'x'` | danger, R1 (한 테이블만 거르는 조건은 연결이 아님) |
+| `SELECT b.name FROM bart_lines b CROSS JOIN project_management p WHERE b.name = p.project` | 항목 없음 (전에는 danger) |
+| `SELECT b.name FROM bart_lines b, project_management p WHERE b.name = p.project` | 항목 없음 |
+| `SELECT name, num, m.mx FROM birth_names CROSS JOIN (SELECT max(num) AS mx FROM birth_names) m WHERE state = 'CA' LIMIT 10` | 항목 없음 (전에는 danger). `/execute/`로 실제 실행해 10행 확인 |
+| 위와 같되 쉼표 조인이고 서브쿼리가 `max(num) AS mx, count(*) AS n` | 항목 없음 |
+| 위 CROSS JOIN의 서브쿼리에 `GROUP BY state` 추가 | danger, R1 |
+
+하지 않은 것
+
+- 백엔드 전체 테스트는 돌리지 않았다. 밤에 돌렸던 범위(위 표)를 다시 돌렸다.
+- 프론트엔드 Jest와 브라우저 확인은 다시 돌리지 않았다. 프론트엔드 파일이 바뀌지 않았고, 화면은 API 결과를 그대로 보여 주기 때문이다. 3절의 7·8·8a번은 브라우저에서 직접 해 보면 된다.
+- `pre-commit run --all-files`는 여전히 돌리지 못했다(호스트에 pre-commit 없음).
+
+(b)를 구현하며 정한 것 (요청 문장에 없던 세부 기준)
+
+- **집계를 감싼 식도 집계 열로 본다.** `COALESCE(max(x), 0)`, `max(x) - min(x)`, `CAST(max(ts) AS DATE)`, `count(*) FILTER (WHERE ...)`, `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`. 어느 것이든 결과는 한 행이다. 집계 밖에 열이 있거나(`max(x) + y`), 집계가 없는 열이 섞여 있거나(`max(x), 1`), 윈도 함수·스칼라 서브쿼리·UNION이면 예외로 보지 않는다.
+- **조인 대상에 직접 쓴 서브쿼리만 본다.** 요청이 "조인 대상이 서브쿼리"였다. CTE 이름 참조와 FROM 첫 소스는 넣지 않았다(9절 5번). 넣으려면 CTE는 이름 해석(같은 이름의 테이블, 정의 순서)이, FROM 첫 소스는 `UPDATE ... FROM`처럼 대상 테이블이 따로 있는 문장의 처리가 필요하다. 필요하면 다음 작업으로 할 수 있다.
+- **SQLite의 `MAX(a, b)`는 집계로 치지 않는다.** 인자가 둘 이상이면 행마다 값을 비교하는 스칼라 함수다.

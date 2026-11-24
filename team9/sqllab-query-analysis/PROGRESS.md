@@ -1,5 +1,5 @@
 # 진행 상황
-마지막 갱신: 2026-11-24 03:35 KST (작업 시작 01:50. 4~5단계 때 적었던 갱신 시각은 시계를 보지 않고 어림해 실제보다 늦게 적혀 있었고, 여기서 바로잡았다)
+마지막 갱신: 2026-11-24 09:42 KST (야간 작업 01:50 ~ 03:35, 같은 날 아침에 후속 작업)
 
 ## 체크리스트
 - [x] 0단계 환경 확인과 준비
@@ -11,10 +11,11 @@
 - [x] 6단계 품질 점검 (전체 재실행, 린트, mypy, 독립 검토 반영)
 - [x] 7단계 (선택) 브라우저 자동 확인 (Playwright 54개 항목 통과, 화면 12장)
 - [x] 8단계 마무리 문서
+- [x] 후속(11-24 아침): 사용자 결정 두 가지 반영 — 서버 기본 규칙은 한계로 기록, R1 완화 (규칙 엔진 단위 테스트 362개 통과)
 
 ## 지금 하는 일 / 다음에 할 일
 - 모든 단계를 끝냈다. 결과와 아침에 확인할 순서는 `REPORT.md`에 있다.
-- 사용자 결정이 필요한 것 두 가지(`REPORT.md` 9절): 서버 기본 규칙을 화면에 반영할지, 명시적 CROSS JOIN을 항상 위험으로 볼지.
+- 결정이 필요했던 두 가지는 11-24 아침에 답을 받아 반영했다(아래 "후속 작업", `REPORT.md` 10절). 남은 결정 사항은 없다.
 
 ## 결정 사항 (무엇을, 왜)
 - **examples 역할/DB를 직접 만들었다.** `db-light` 볼륨에 `examples` 역할과 DB가 없어서 `superset-init-light`가 `Exited (1)`로 죽어 있었다(백엔드는 `Created` 상태로 한 번도 뜨지 못함). 원인은 저장소의 `docker/docker-entrypoint-initdb.d/examples-init.sh`가 `psql`을 DB 이름 없이 불러 기본 DB `superset`에 붙으려 하는데, light 구성의 DB 이름은 `superset_light`라서 최초 초기화 때 실패한 것. 볼륨을 지우지 않고, 같은 스크립트를 `PGDATABASE=superset_light`로 한 번 실행해 역할과 DB만 추가했다. 그 뒤 `up -d`로 초기화가 `Exited (0)`으로 끝났다.
@@ -52,13 +53,28 @@
   - 분석 응답이 깨져 있으면(`result`나 `findings`가 없음) 실패로 처리하고 실행은 진행한다. `runQueryWithAnalysis()`에도 try/catch를 둬서 어떤 예외가 나도 실행으로 넘어간다.
   - Run을 연타하면 분석이 끝나기 전 두 번째 클릭이 쿼리를 한 번 더 실행하던 문제. 분석 대기 중에는 Run을 무시한다(`useRef` 플래그).
   - 확인 모달이 닫히는 애니메이션 동안 목록이 비던 문제. 열림 여부(`isConfirmOpen`)와 내용(`pendingRun`)을 분리했다.
-- **검토에서 나왔지만 고치지 않은 것** (REPORT의 "알려진 문제"에 옮겨 적는다): 서버 설정 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`가 SQL Lab 화면에는 반영되지 않는 점(화면이 항상 5개 규칙을 다 보내므로. 고치려면 설계 범위 밖인 `superset/views/base.py`를 건드려야 한다), 명시적 CROSS JOIN을 항상 위험으로 보는 점(설계 그대로), SQL을 고쳐도 배너가 남는 점, R1이 "연결이 하나라도 있는가"만 보는 점.
+- **검토에서 나왔지만 고치지 않은 것** (REPORT의 "알려진 문제"에 옮겨 적는다): 서버 설정 `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`가 SQL Lab 화면에는 반영되지 않는 점(화면이 항상 5개 규칙을 다 보내므로. 고치려면 설계 범위 밖인 `superset/views/base.py`를 건드려야 한다), 명시적 CROSS JOIN을 항상 위험으로 보는 점(설계 그대로였고, 11-24 아침 결정으로 완화했다), SQL을 고쳐도 배너가 남는 점, R1이 "연결이 하나라도 있는가"만 보는 점.
 - **배너를 압축형으로 바꿨다.** 실제 브라우저에서 보니 antd의 설명형 Alert는 항목 3개일 때 약 160px를 차지해 편집기(기본 약 180px)가 거의 사라졌다. 제목 한 줄 + 목록(최대 3줄, 넘으면 스크롤)으로 줄였다.
+
+## 후속 작업 (2026-11-24 아침, 사용자 결정 반영)
+- **결정 1: 서버 기본 규칙은 코드를 고치지 않는다.** `SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES`는 `rules`를 보내지 않는 API 호출에만 적용되고, SQL Lab 화면은 항상 사용자 설정을 보낸다. 이 내용을 `team9/features/sqllab-query-analysis.md`(5절, 8절)와 `REPORT.md`(1절, 9절)에 한계로 적었다.
+- **결정 2: R1 완화.** `superset/sql/analyze.py`와 `tests/unit_tests/sql/test_analyze.py`만 고쳤다(커밋 `c30a56172f`, 테스트만 다듬은 `ba7110a659`·`59f2717f1c`). 프론트엔드 파일은 건드리지 않았다.
+  - (a) 명시적 CROSS JOIN을 쉼표 조인과 같은 기준으로 판정한다. "CROSS면 바로 해당" 분기와 방언 구분 헬퍼(`_comma_join_parsed_as_cross`)를 지웠다. 모든 방언이 같은 코드 경로를 탄다.
+  - (b) 조인 대상이 "모든 선택 열이 집계 함수이고 GROUP BY가 없는 서브쿼리"면 제외한다(`CartesianJoinRule._is_single_row`).
+- **(b)의 세부 기준은 내가 정했다.** 요청 문장은 "모든 선택 열이 집계 함수"였다.
+  - 집계를 감싼 식도 집계 열로 본다: `COALESCE(max(x), 0)`, `max(x) - min(x)`, `CAST(max(ts) AS DATE)`, `count(*) FILTER (WHERE ...)`, `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`. 결과가 한 행인 것은 같고, 이런 식을 빼면 흔한 쿼리에 모달이 계속 뜬다. 판정은 "식 안에 집계가 하나 이상 있고, 집계 밖에는 열·윈도 함수·서브쿼리가 없다"이다.
+  - 집계가 없는 열이 하나라도 섞이면(`SELECT max(x), 1`, `SELECT k, max(x)`) 예외로 보지 않는다. 요청 문장 그대로다.
+  - sqlglot이 집계로 아는 함수(`exp.AggFunc`)만 집계로 친다. 사용자 정의 집계는 걸린다. SQLite의 `MAX(a, b)`는 스칼라 함수라 집계에서 뺐다.
+  - 괄호를 한 겹 더 친 서브쿼리는 풀어서 본다. UNION, PIVOT/UNPIVOT이 붙은 서브쿼리는 예외로 보지 않는다.
+- **넣지 않은 것: CTE 이름 참조와 FROM 첫 소스.** `WITH m AS (SELECT max(x) FROM t) ... CROSS JOIN m`과 `FROM (SELECT max(x) FROM t) m CROSS JOIN a`는 의미상 같은 안전한 쿼리지만 여전히 걸린다. 요청이 "조인 대상이 서브쿼리"였고, 둘 다 별도 처리가 필요하다. CTE는 이름 해석(같은 이름의 실제 테이블, WITH 안의 정의 순서)을 해야 한다. FROM 첫 소스까지 보면 `UPDATE t SET ... FROM (SELECT max(x) ...) m, v`에서 `v`와 대상 테이블 `t`의 곱을 놓치게 되므로 UPDATE/DELETE를 따로 다뤄야 한다. 조인 대상이 한 행 이하면 어떤 문장에서든 행 수가 늘지 않으므로, 조인 대상만 보는 지금 방식은 문장 종류를 가릴 필요가 없다. 현재 동작은 테스트에 적어 두었고, 문서의 한계에 넣었다.
+- **확인.** 규칙 엔진 362, 커맨드·스키마 22, 파서 회귀 489, 통합 테스트 파일 전체 23(`-k analyze` 7) 통과. ruff·mypy 통과. 떠 있는 서버에 분석 API를 8가지 SQL로 호출해 판정을 확인했고(`REPORT.md` 10절 표), 집계 서브쿼리 CROSS JOIN 쿼리는 `/execute/`로 실제 실행해 10행을 받았다.
+- **돌리지 않은 것.** 백엔드 전체 테스트, 프론트엔드 Jest, 브라우저 확인. 프론트엔드는 바뀐 파일이 없다.
 
 ## 설계와 달라진 점
 규칙 엔진 (`superset/sql/analyze.py`). 컨테이너에서 sqlglot 28.10.0 AST를 직접 찍어 보고 정했다.
 
-- **R1, 쉼표 조인이 CROSS로 파싱되는 방언.** SQLite·BigQuery·ClickHouse·Databricks·Hive·Spark 방언은 `FROM a, b`를 `CROSS JOIN`과 똑같은 AST(`kind=CROSS`)로 만든다. 그래서 이 방언에서는 "CROSS이면 바로 해당" 규칙을 쓰면 `FROM a, b WHERE a.id = b.id`가 위험으로 잘못 걸린다. 이 여섯 방언에서는 CROSS도 WHERE 연결 조건 검사를 거치게 했다(위험 오탐을 피하는 쪽). PostgreSQL·MySQL 등 나머지는 설계대로 명시적 CROSS JOIN이면 바로 해당.
+- **R1, 명시적 CROSS JOIN (11-24 아침 결정으로 바뀜).** 설계는 "`kind`가 CROSS이면 바로 해당"이다. 지금은 쉼표 조인·ON 없는 JOIN·CROSS JOIN을 모두 같은 기준(두 테이블을 잇는 등호 조건이 없을 때만 해당)으로 보고, 방언에 따른 차이가 없다. 밤의 구현은 `FROM a, b`를 `CROSS JOIN`과 똑같은 AST(`kind=CROSS`)로 만드는 여섯 방언(SQLite·BigQuery·ClickHouse·Databricks·Hive·Spark)에서만 이렇게 하고 PostgreSQL·MySQL 등은 설계대로였다.
+- **R1, 한 행짜리 집계 서브쿼리 예외 (11-24 아침 결정으로 추가, 설계에 없음).** 조인 대상이 "모든 선택 열이 집계 함수이고 GROUP BY가 없는 서브쿼리"면 해당하지 않는다. 세부 기준과 넣지 않은 경우는 위 "후속 작업"에 있다.
 - **R1, 연결 조건의 범위를 조금 넓혔다.** 설계는 "WHERE 안의 `exp.EQ`, 양쪽이 모두 열"인데, (1) 양쪽이 열을 감싼 식이어도 인정(`CAST(a.id AS TEXT) = LOWER(b.code)`), (2) `IS NOT DISTINCT FROM`(`exp.NullSafeEQ`)도 등호로 인정, (3) 같은 SELECT 안 다른 JOIN의 ON 절에 있는 등호도 인정(`FROM a, b JOIN c ON c.a_id = a.id AND c.b_id = b.id`). 모두 위험 오탐을 줄이는 방향. `a.id > b.id` 같은 부등호 조건은 설계대로 연결 조건으로 보지 않는다.
 - **R1, 제외 대상.** 설계의 LATERAL·UNNEST 외에 FROM 절의 테이블 함수(`generate_series`, `jsonb_array_elements`, Snowflake `TABLE(FLATTEN(...))`), ClickHouse `ARRAY JOIN`, T-SQL `CROSS APPLY`, ASOF/POSITIONAL 조인도 제외했다. 실제로 검사하는 대상은 조인 상대가 일반 테이블·서브쿼리·VALUES인 경우뿐이다.
 - **R1, `detail.tables`.** 조인 왼쪽에 있는 소스들과 조인된 테이블을 순서대로 넣는다(`FROM a, b, c` → `["a","b"]`, `["a","b","c"]` 두 건). 별칭이 아니라 테이블 이름을 쓴다.
@@ -91,7 +107,8 @@ API
 - **`npm run test` 전체, `npm run type` 전체.** 지시서가 금지. SQL Lab 관련 파일만 지정해 돌렸다.
 - **`pre-commit run --all-files`.** 호스트에 pre-commit이 없고 훅도 설치돼 있지 않다. 훅이 하는 검사 중 ruff, mypy, prettier, oxlint, 기능 플래그 문서 동기화는 컨테이너에서 직접 했다. 프론트 타입 훅(`scripts/check-type.js`)은 돌리지 못했다.
 - **백엔드에서 플래그를 끈 화면의 캡처.** 확인은 했지만(7개 항목 통과) 캡처를 다시 찍는 과정에서 지워졌다. `11-flag-off.png`는 프론트에서 플래그를 끈 경우다.
-- **서버 기본 규칙을 화면에 반영하는 일, 명시적 CROSS JOIN 판정 완화.** 검토에서 나왔지만 각각 범위 밖 파일 수정과 설계 변경이라 하지 않았다.
+- **서버 기본 규칙을 화면에 반영하는 일.** 범위 밖 파일(`superset/views/base.py`)을 고쳐야 해서 밤에는 하지 않았고, 11-24 아침에 "코드는 고치지 않고 한계로 적는다"로 결정됐다.
+- **R1 예외를 CTE 이름 참조와 FROM 첫 소스까지 넓히는 일.** 요청 범위 밖이고 별도 처리가 필요해서 하지 않았다("후속 작업" 참고). 명시적 CROSS JOIN 판정 완화는 밤에는 설계 변경이라 하지 않았다가 11-24 아침 결정으로 했다.
 
 ## 환경 메모 (실제로 동작한 명령, examples DB 테이블)
 - 시작 시점: 브랜치 `feature/sqllab-query-analysis`, HEAD `c83fb2bb1d` (= 태그 `6.1.0`), 작업 커밋 없음.
