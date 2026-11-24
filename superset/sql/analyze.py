@@ -32,14 +32,13 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
-from typing import Any, cast, TypedDict
+from typing import Any, TypedDict
 
 from flask_babel import gettext as __
 from sqlglot import exp
-from sqlglot.dialects.dialect import Dialect, DialectType
 
 from superset.exceptions import SupersetParseError
-from superset.sql.parse import SQLGLOT_DIALECTS, SQLScript, SQLStatement
+from superset.sql.parse import SQLScript, SQLStatement
 
 logger = logging.getLogger(__name__)
 
@@ -220,20 +219,36 @@ def _unique(names: list[str]) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-@functools.lru_cache(maxsize=None)
-def _comma_join_parsed_as_cross(engine: str) -> bool:
+def _is_aggregate_call(node: exp.Expression) -> bool:
     """
-    Check if the dialect of the engine parses comma joins as ``CROSS JOIN``.
+    Check if a node is a call to an aggregate function.
 
-    Dialects where the comma has the same precedence as ``JOIN`` (BigQuery,
-    ClickHouse, Databricks, Hive, Spark, SQLite) give ``FROM a, b`` the same AST
-    as ``FROM a CROSS JOIN b``, so an explicit ``CROSS JOIN`` can't be told
-    apart from a comma join in those dialects.
+    ``COUNT(*) FILTER (WHERE ...)`` and ``... WITHIN GROUP (ORDER BY ...)`` wrap
+    the function, so the wrapper is taken as the call.
     """
-    # the mapping mixes `Dialects` members and dialect classes
-    dialect = cast(DialectType, SQLGLOT_DIALECTS.get(engine))
-    parser = Dialect.get_or_raise(dialect).parser_class
-    return bool(getattr(parser, "JOINS_HAVE_EQUAL_PRECEDENCE", False))
+    if isinstance(node, (exp.Filter, exp.WithinGroup)):
+        node = node.this
+    if isinstance(node, (exp.Max, exp.Min)) and node.expressions:
+        # SQLite `MAX(a, b)` is the scalar function that compares its arguments
+        return False
+    return isinstance(node, exp.AggFunc)
+
+
+def _is_aggregate_expression(expression: exp.Expression) -> bool:
+    """
+    Check if a selected column is computed from aggregate functions only.
+
+    ``MAX(x)``, ``COALESCE(MAX(x), 0)`` and ``MAX(x) - MIN(x)`` qualify. A column
+    outside an aggregate, a window function, a nested query and an expression
+    without any aggregate don't.
+    """
+    has_aggregate = False
+    for node in expression.walk(prune=_is_aggregate_call):
+        if _is_aggregate_call(node):
+            has_aggregate = True
+        elif isinstance(node, (exp.Column, exp.Window, exp.Query)):
+            return False
+    return has_aggregate
 
 
 class QueryRule(ABC):
@@ -270,6 +285,11 @@ class QueryRule(ABC):
 class CartesianJoinRule(QueryRule):
     """
     R1: a join without a join condition, which produces a Cartesian product.
+
+    Comma joins, ``JOIN`` without ``ON`` and explicit ``CROSS JOIN`` are judged
+    alike in every dialect: the join is reported unless an equality predicate
+    links the joined table to another one, or the joined subquery never returns
+    more than one row.
     """
 
     rule_id = "R1"
@@ -280,18 +300,14 @@ class CartesianJoinRule(QueryRule):
 
     def check(self, statement: SQLStatement, index: int) -> list[Finding]:
         parsed = statement._parsed  # pylint: disable=protected-access
-        comma_is_cross = _comma_join_parsed_as_cross(statement.engine)
 
         findings = []
         for join in parsed.find_all(exp.Join):
-            if not self._is_candidate(join):
-                continue
-
-            explicit_cross = (
-                str(join.args.get("kind") or "").upper() == "CROSS"
-                and not comma_is_cross
-            )
-            if not explicit_cross and self._is_linked(join):
+            if (
+                not self._is_candidate(join)
+                or self._is_single_row(join.this)
+                or self._is_linked(join)
+            ):
                 continue
 
             table = _source_name(join.this)
@@ -332,6 +348,27 @@ class CartesianJoinRule(QueryRule):
             # a function in the FROM clause, eg, `generate_series(1, 3)`
             return isinstance(target.this, exp.Identifier)
         return isinstance(target, (exp.Subquery, exp.Values))
+
+    @staticmethod
+    def _is_single_row(source: exp.Expression) -> bool:
+        """
+        Check if a joined subquery never returns more than one row.
+
+        That is the case when every selected column is an aggregate and there is
+        no ``GROUP BY``, eg, ``(SELECT MAX(x) FROM t)``. Joining it never
+        multiplies the rows of the other side.
+        """
+        while isinstance(source, exp.Subquery):
+            # a parenthesized join or an `UNPIVOT` can return more rows
+            if source.args.get("joins") or source.args.get("pivots"):
+                return False
+            source = source.this
+
+        if not isinstance(source, exp.Select) or source.args.get("group"):
+            return False
+        return bool(source.expressions) and all(
+            _is_aggregate_expression(expression) for expression in source.expressions
+        )
 
     @staticmethod
     def _preceding_sources(join: exp.Join) -> list[exp.Expression]:
