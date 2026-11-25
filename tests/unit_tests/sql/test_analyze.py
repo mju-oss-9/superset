@@ -1054,27 +1054,29 @@ def test_cartesian_join_single_row_cte_edge_cases() -> None:
             "postgresql",
             [["orders", "orders"]],
         ),
-        # a correlated subquery that reads two tables links them
+        # the columns of a subquery inside a condition don't link the tables of
+        # the query, even when the subquery happens to connect them (a limitation:
+        # telling these apart from anti joins written as `(SELECT COUNT(*) ...) =
+        # 0` or from subqueries that read each table on its own isn't possible)
         (
             "SELECT * FROM customers c JOIN orders o "
             "ON o.id = (SELECT max(o2.id) FROM orders o2 WHERE o2.cid = c.id)",
             "postgresql",
-            [],
+            [["customers", "orders"]],
         ),
         (
             "SELECT * FROM customers c LEFT JOIN orders o ON o.id = "
             "(SELECT o2.id FROM orders o2 WHERE o2.customer_id = c.id "
             "ORDER BY o2.created_at DESC LIMIT 1)",
             "mysql",
-            [],
+            [["customers", "orders"]],
         ),
         (
             "SELECT * FROM a, b "
             "WHERE EXISTS (SELECT 1 FROM c WHERE c.a_id = a.id AND c.b_id = b.id)",
             "postgresql",
-            [],
+            [["a", "b"]],
         ),
-        # ... unless it is negated
         (
             "SELECT * FROM a, b "
             "WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.a_id = a.id AND c.b_id = b.id)",
@@ -1221,6 +1223,101 @@ def test_cartesian_join_single_row_cte_edge_cases() -> None:
             [["t", "UNNEST(ARRAY[1, 2])"]],
         ),
         ("SELECT * FROM ((a)), b", "postgresql", [["a", "b"]]),
+        # --- second round
+        # a window function with IGNORE NULLS isn't an aggregate
+        (
+            "SELECT d.day, s.v FROM ds.calendar d CROSS JOIN (SELECT ts, "
+            "LAST_VALUE(price IGNORE NULLS) OVER (ORDER BY ts) AS v FROM ds.prices) s",
+            "bigquery",
+            [["calendar", "s"]],
+        ),
+        (
+            "SELECT * FROM t CROSS JOIN "
+            "(SELECT FIRST_VALUE(x) IGNORE NULLS OVER (ORDER BY ts) AS v FROM u) s",
+            "snowflake",
+            [["t", "s"]],
+        ),
+        # an outer join links to a source of the kept side that may have many
+        # rows, wherever a single row source is written
+        (
+            "WITH params AS (SELECT DATE '2024-01-01' AS start_dt) "
+            "SELECT c.id, count(o.id) FROM params p CROSS JOIN customers c "
+            "LEFT JOIN orders o ON o.customer_id = c.id AND o.created_at >= p.start_dt "
+            "GROUP BY c.id",
+            "postgresql",
+            [],
+        ),
+        (
+            "WITH params AS (SELECT DATE '2024-01-01' AS start_dt) "
+            "SELECT c.id, count(o.id) FROM customers c CROSS JOIN params p "
+            "LEFT JOIN orders o ON o.customer_id = c.id AND o.created_at >= p.start_dt "
+            "GROUP BY c.id",
+            "postgresql",
+            [],
+        ),
+        # subqueries that don't link the tables, written in many ways
+        (
+            "SELECT * FROM users u CROSS JOIN products p WHERE (SELECT COUNT(*) "
+            "FROM purchases x WHERE x.user_id = u.id AND x.product_id = p.id) = 0",
+            "mysql",
+            [["users", "products"]],
+        ),
+        (
+            "SELECT * FROM a, b "
+            "WHERE EXISTS (SELECT 1 FROM c WHERE c.a_id = a.id OR c.b_id = b.id)",
+            "postgresql",
+            [["a", "b"]],
+        ),
+        (
+            "SELECT * FROM a, b "
+            "WHERE EXISTS (SELECT 1 FROM c, d WHERE c.a_id = a.id AND d.b_id = b.id)",
+            "postgresql",
+            [["a", "b"]],
+        ),
+        # the correlation and the condition of a LEFT JOIN LATERAL together link
+        # one source of the left side
+        (
+            "SELECT * FROM a CROSS JOIN b "
+            "LEFT JOIN LATERAL (SELECT * FROM c WHERE c.aid = a.id) l ON l.bid = b.id",
+            "postgresql",
+            [["a", "b"]],
+        ),
+        # a RIGHT join keeps its right side whole
+        (
+            "SELECT * FROM sales x RIGHT JOIN (calendar d CROSS JOIN stores s) "
+            "ON x.day = d.day AND x.store_id = s.id",
+            "postgresql",
+            [["sales", "calendar", "stores"]],
+        ),
+        (
+            "SELECT * FROM a LEFT JOIN (b CROSS JOIN c) ON b.x = a.x AND c.y = a.y",
+            "postgresql",
+            [],
+        ),
+        # a target with an alias of its own is a second copy of the table
+        (
+            "UPDATE orders o SET x = 1 FROM orders, customers c "
+            "WHERE orders.cid = c.id",
+            "postgresql",
+            [["orders", "orders"]],
+        ),
+        # T-SQL: `dbo.orders` is `orders`
+        ("UPDATE dbo.orders SET x = 1 FROM orders o WHERE o.flag = 1", "mssql", []),
+        # USING pairs within its FROM item: the comma binds looser than JOIN
+        (
+            "SELECT * FROM orders o, (SELECT max(dt) AS dt FROM snapshots) m "
+            "JOIN balances b USING (dt)",
+            "postgresql",
+            [["orders", "m", "balances"]],
+        ),
+        # ... and with the subquery that has the USING column
+        (
+            "SELECT * FROM accounts a CROSS JOIN "
+            "(SELECT max(snapshot_date) AS snapshot_date FROM balances) latest "
+            "JOIN balances b USING (snapshot_date)",
+            "postgresql",
+            [["accounts", "latest", "balances"]],
+        ),
     ],
 )
 def test_cartesian_join_review_cases(

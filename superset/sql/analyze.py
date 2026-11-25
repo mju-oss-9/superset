@@ -55,8 +55,11 @@ _FILTERING_JOIN_KINDS = {"SEMI", "ANTI"}
 # join methods that pair the rows of both sides without a condition
 _PAIRING_JOIN_METHODS = {"NATURAL", "POSITIONAL", "ASOF"}
 
-# outer joins that keep every row of their left side
-_PRESERVING_SIDES = {"LEFT", "FULL"}
+# outer joins, which keep every row of one side (both for FULL)
+_OUTER_SIDES = {"LEFT", "RIGHT", "FULL"}
+
+# nodes that wrap the function of a window, eg, `LAST_VALUE(x) IGNORE NULLS`
+_CALL_WRAPPERS = (exp.Filter, exp.WithinGroup, exp.IgnoreNulls, exp.RespectNulls)
 
 # stands for the current row of the queries around a correlated subquery
 _ENCLOSING = -1
@@ -287,9 +290,10 @@ def _has_aggregate(select: exp.Select) -> bool:
         for node in expression.walk(prune=lambda node: isinstance(node, exp.Query)):
             if isinstance(node, exp.Window):
                 call = node.this
+                while isinstance(call, _CALL_WRAPPERS):
+                    windowed.add(id(call))
+                    call = call.this
                 windowed.add(id(call))
-                if isinstance(call, (exp.Filter, exp.WithinGroup)):
-                    windowed.add(id(call.this))
             elif id(node) not in windowed and _is_aggregate_call(node):
                 return True
     return False
@@ -481,15 +485,19 @@ class _Block:
     sources: list[exp.Expression] = field(default_factory=list)
     # the names that columns use to refer to the sources
     names: dict[str, list[exp.Expression]] = field(default_factory=dict)
-    # the `WHERE` clause and the conditions of the other joins
+    # the `WHERE` clause and the conditions of inner and semi joins
     conditions: list[exp.Expression] = field(default_factory=list)
-    # the right side and the conditions of each LEFT or FULL join
-    outer_joins: list[tuple[list[exp.Expression], list[exp.Expression]]] = field(
-        default_factory=list
+    # outer joins: the position of their first source, their sources, their
+    # conditions and their side
+    outer_joins: list[tuple[int, list[exp.Expression], list[exp.Expression], str]] = (
+        field(default_factory=list)
     )
-    # positions of the sources paired by `USING`, `NATURAL JOIN` and similar
-    # joins: the last source before the join and the first one it joins
-    paired: list[tuple[int, int]] = field(default_factory=list)
+    # sources paired by `USING`, `NATURAL JOIN` and similar joins: the position
+    # of the last source before the join, of the first one it joins, and the
+    # `USING` columns
+    paired: list[tuple[int, int, list[str]]] = field(default_factory=list)
+    # positions where a comma starts a new item of the `FROM` clause
+    items: set[int] = field(default_factory=set)
     # ids of the sources of semi and anti joins, which never add rows
     filters: set[int] = field(default_factory=set)
 
@@ -531,29 +539,24 @@ class _Block:
             if (condition := join.args.get(key)) is not None
         ]
         kind = str(join.args.get("kind") or "").upper()
+        side = str(join.args.get("side") or "").upper()
+        method = str(join.args.get("method") or "").upper()
+        using = [column.name for column in join.args.get("using") or []]
+        if not (kind or side or method or using or conditions):
+            # a comma, which binds looser than JOIN
+            self.items.add(start)
+
         if kind in _FILTERING_JOIN_KINDS:
             self.filters.update(id(source) for source in joined)
             # an anti join keeps the rows that its condition doesn't match
             self.conditions.extend(conditions if kind == "SEMI" else [])
-        elif str(join.args.get("side") or "").upper() in _PRESERVING_SIDES:
-            self.outer_joins.append((joined, conditions))
+        elif side in _OUTER_SIDES:
+            self.outer_joins.append((start, joined, conditions, side))
         else:
             self.conditions.extend(conditions)
 
-        method = str(join.args.get("method") or "").upper()
-        if previous >= 0 and (
-            join.args.get("using") or method in _PAIRING_JOIN_METHODS
-        ):
-            self.paired.append((previous, start))
-
-    def first(self, keys: set[int]) -> int:
-        """
-        Return the key of the source written first. The enclosing row comes last.
-        """
-        positions = {
-            id(source): position for position, source in enumerate(self.sources)
-        }
-        return min(keys, key=lambda key: positions.get(key, len(positions)))
+        if previous >= 0 and (using or method in _PAIRING_JOIN_METHODS):
+            self.paired.append((previous, start, using))
 
 
 @dataclass
@@ -682,11 +685,13 @@ class _ProductAnalysis:
         That is the case when it is the alias of a source (T-SQL ``UPDATE o ...
         FROM orders o``, MySQL ``DELETE FROM o USING orders o``), or the name of
         a source written without an alias. T-SQL also matches an aliased table
-        by its name. In PostgreSQL ``UPDATE t ... FROM t AS t2`` the target is a
-        second copy of the table.
+        by its name. A target with an alias of its own, and PostgreSQL ``UPDATE
+        t ... FROM t AS t2``, are a second copy of the table.
         """
-        if not isinstance(target, exp.Table) or not isinstance(
-            target.this, exp.Identifier
+        if (
+            not isinstance(target, exp.Table)
+            or not isinstance(target.this, exp.Identifier)
+            or target.alias
         ):
             return False
 
@@ -699,8 +704,9 @@ class _ProductAnalysis:
         for source in items.sources:
             if not isinstance(source, exp.Table):
                 continue
+            # `dbo.orders` and `orders` are taken to be the same table
             same_table = source.name == target.name and (
-                not target.db or source.db == target.db
+                not target.db or not source.db or source.db == target.db
             )
             if (source.alias and not target.db and source.alias == target.name) or (
                 same_table and (self._tsql or not source.alias)
@@ -822,20 +828,26 @@ class _ProductAnalysis:
             for group in links.groups:
                 groups.link(*group)
             guesses.extend(links.guesses)
-        for joined, conditions in block.outer_joins:
-            guesses.extend(self._attach(block, joined, conditions, query, groups))
-        for previous, start in block.paired:
+        for outer_join in block.outer_joins:
+            guesses.extend(self._attach(block, outer_join, query, groups))
+        for previous, start, using in block.paired:
             groups.link(
-                id(self._left_neighbor(block, previous)), id(block.sources[start])
+                id(self._left_neighbor(block, previous, using)),
+                id(block.sources[start]),
             )
 
-        attached = {id(source) for joined, _ in block.outer_joins for source in joined}
+        # the right side of a LEFT or FULL join is linked by `_attach`
+        attached = {
+            id(source)
+            for _, joined, _, side in block.outer_joins
+            if side != "RIGHT"
+            for source in joined
+        }
         for source in filter(_is_correlated, block.sources):
-            owners, unknown = self._dependencies(source, query)
+            if id(source) in attached:
+                continue
+            owners, unknown = self._dependencies(source, query, nested=True)
             owners.discard(id(source))
-            if owners and id(source) in attached:
-                # the right side of a LEFT JOIN is linked to one source at most
-                owners = {block.first(owners)}
             groups.link(id(source), *owners)
             if unknown and not owners:
                 guesses.append(id(source))
@@ -844,54 +856,133 @@ class _ProductAnalysis:
     def _attach(
         self,
         block: _Block,
-        joined: list[exp.Expression],
-        conditions: list[exp.Expression],
+        outer_join: tuple[int, list[exp.Expression], list[exp.Expression], str],
         query: exp.Expression,
         groups: _Groups,
     ) -> list[int | None]:
         """
-        Link the right side of a LEFT or FULL join to its left side.
+        Link the two sides of an outer join.
 
-        The join keeps every row of the left side whatever the condition says,
-        so the condition can't link the sources of the left side to each other:
-        it links the right side to one of them at most. Returns the guesses.
+        The preserved side (the left side of a LEFT or FULL join, the right side
+        of a RIGHT join) keeps every row whatever the condition says, so the
+        condition can't link its sources to each other: the sources of the other
+        side are linked to one source of it. Returns the guesses.
         """
-        right = {id(source) for source in joined}
-        left: set[int] = set()
-        guesses: list[int | None] = []
-        for condition in conditions:
-            links = self._links(condition, query)
-            for group in links.groups:
-                if inside := group & right:
-                    groups.link(*inside)
-                    left |= group - right
-            if links.guesses:
-                # a column whose source is unknown may be of the right side
-                guesses.append(id(joined[0]))
-        if left:
-            groups.link(id(joined[0]), block.first(left))
-        return guesses
+        start, joined, conditions, side = outer_join
+        preserved = {
+            id(source)
+            for source in (joined if side == "RIGHT" else block.sources[:start])
+        }
+        links = self._outer_links(joined, conditions, side, query)
 
-    def _left_neighbor(self, block: _Block, position: int) -> exp.Expression:
+        anchors: set[int] = set()
+        touched: set[int] = set()
+        for group in links.groups:
+            if len(free := group - preserved) > 1:
+                groups.link(*free)
+            if free and (kept := group & preserved):
+                touched.update(free)
+                anchors.update(kept)
+        if anchors:
+            groups.link(self._anchor(block, anchors), *touched)
+        return links.guesses
+
+    def _outer_links(
+        self,
+        joined: list[exp.Expression],
+        conditions: list[exp.Expression],
+        side: str,
+        query: exp.Expression,
+    ) -> _Links:
+        """
+        Find what the condition of an outer join links, together with the
+        correlation of its joined side (``LEFT JOIN LATERAL`` and the like).
+        """
+        links = _Links()
+        for condition in conditions:
+            found = self._links(condition, query)
+            links.groups.extend(found.groups)
+            if found.guesses:
+                # a column whose source is unknown may link the joined side
+                links.guesses.append(id(joined[0]))
+        for source in filter(_is_correlated, joined if side != "RIGHT" else []):
+            owners, unknown = self._dependencies(source, query, nested=True)
+            owners.discard(id(source))
+            links.groups.append(owners | {id(source)})
+            if unknown and not owners:
+                links.guesses.append(id(source))
+        return links
+
+    def _anchor(self, block: _Block, keys: set[int]) -> int:
+        """
+        Return the source that the other side of an outer join is linked to: the
+        first written one that may have many rows, otherwise the first one.
+        """
+        positions = {
+            id(source): position for position, source in enumerate(block.sources)
+        }
+
+        def order(key: int) -> tuple[int, int]:
+            if (position := positions.get(key)) is None:
+                # the enclosing row
+                return 2, 0
+            source = block.sources[position]
+            one_row = key in block.filters or self.at_most_one_row(source)
+            return int(one_row), position
+
+        return min(keys, key=order)
+
+    def _left_neighbor(
+        self,
+        block: _Block,
+        position: int,
+        using: list[str],
+    ) -> exp.Expression:
         """
         Return the source that a ``USING`` or ``NATURAL`` join pairs with.
 
-        That's the closest source before the join that may return many rows: a
-        single row source written in between doesn't change the pairing, so the
-        order of the sources doesn't matter.
+        Only the sources of the same ``FROM`` item count, since a comma binds
+        looser than ``JOIN``. A subquery or CTE whose known columns include the
+        ``USING`` columns wins. Otherwise it's the closest source that may have
+        many rows, so that a single row source written in between doesn't
+        change the pairing.
         """
-        for source in reversed(block.sources[: position + 1]):
+        first = max((item for item in block.items if item <= position), default=0)
+        candidates = block.sources[first : position + 1][::-1]
+        for source in candidates if using else []:
+            if set(using) <= self._output_names(source):
+                return source
+        for source in candidates:
             if id(source) not in block.filters and not self.at_most_one_row(source):
                 return source
         return block.sources[position]
+
+    def _output_names(self, source: exp.Expression) -> set[str]:
+        """
+        Return the names of the columns of a subquery or CTE, when they are known.
+        """
+        body: exp.Expression | None = source.this
+        alias = source.args.get("alias")
+        if isinstance(source, exp.Table):
+            cte = _find_cte(source) if self._has_ctes else None
+            if cte is None:
+                return set()
+            body, alias = cte.this, cte.args.get("alias")
+        if alias is not None and alias.columns:
+            return {column.name for column in alias.columns}
+        if isinstance(source, (exp.Table, exp.Subquery)) and isinstance(
+            body, exp.Query
+        ):
+            return set(body.named_selects)
+        return set()
 
     def _links(self, condition: exp.Expression, query: exp.Expression) -> _Links:
         """
         Find the sources that a condition links.
 
-        A condition links the sources whose columns it uses, also through a
-        correlated subquery. ``AND`` keeps the links of both sides, ``OR`` only
-        those that every branch makes, and negations link nothing.
+        A condition links the sources whose columns it uses; the columns of a
+        subquery inside it don't count. ``AND`` keeps the links of both sides,
+        ``OR`` only those that every branch makes, and negations link nothing.
         """
         condition = condition.unnest()
         if isinstance(condition, exp.And):
@@ -917,20 +1008,24 @@ class _ProductAnalysis:
         self,
         expression: exp.Expression,
         query: exp.Expression,
+        nested: bool = False,
     ) -> tuple[set[int], int]:
         """
         Find the sources of a query whose columns an expression reads.
 
-        A column inside a nested query counts when it refers to the query (a
-        correlated reference). The columns of the queries around it all stand
-        for one source, ``_ENCLOSING``: their current row, which is fixed while
-        the query runs. Returns the ids, and how many columns of the query can't
-        be told apart.
+        Columns inside a nested query count only when ``nested`` is set, which is
+        for a ``LATERAL`` subquery: then they count when they refer to the query
+        (a correlated reference). The columns of the queries around the query
+        all stand for one source, ``_ENCLOSING``: their current row, which is
+        fixed while the query runs. Returns the ids, and how many columns of the
+        query can't be told apart.
         """
         owners: set[int] = set()
         unknown = 0
         for column in expression.find_all(exp.Column):
             scope = _enclosing_query(column)
+            if scope is not query and not nested:
+                continue
             found = self._owner(column, scope) if scope is not None else None
             if found is None:
                 unknown += scope is query
@@ -989,9 +1084,9 @@ class CartesianJoinRule(QueryRule):
     1. A source (table, subquery, CTE, table function) that provably returns at
        most one row is set aside: it can't multiply the others.
     2. The other sources are grouped by the conditions that use the columns of
-       two of them, also through a correlated subquery. More than one group is
-       a Cartesian product. A LEFT or FULL join keeps its left side whole, so
-       its condition only links the right side to the left side.
+       two of them. More than one group is a Cartesian product. An outer join
+       keeps one side whole, so its condition links the other side to one
+       source of that side, never two of its sources to each other.
 
     The order of the sources and the inner join syntax (comma, ``CROSS JOIN``,
     ``JOIN ... ON``) don't change the outcome.
