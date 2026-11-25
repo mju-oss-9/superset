@@ -18,6 +18,9 @@
 
 from __future__ import annotations
 
+import itertools
+import logging
+
 import pytest
 from pytest_mock import MockerFixture
 
@@ -83,7 +86,290 @@ def test_default_rules() -> None:
 
 # ---------------------------------------------------------------------------
 # R1: join without a join condition
+#
+# Every SELECT (and UPDATE/DELETE) block is checked on its own. Sources that
+# provably return at most one row are set aside, and the other sources must
+# all be linked by conditions that use the columns of two of them.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # a source that returns at most one row doesn't multiply the others,
+        # wherever it is written
+        "WITH m AS (SELECT max(x) AS mx FROM t) SELECT * FROM m CROSS JOIN a",
+        "SELECT * FROM (SELECT max(x) AS mx FROM t) s, a",
+        (
+            "WITH m AS (SELECT max(x) AS mx FROM t), w AS (SELECT * FROM m) "
+            "SELECT * FROM a CROSS JOIN w"
+        ),
+        "WITH m AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN M",
+        "SELECT * FROM a CROSS JOIN (SELECT x FROM b ORDER BY ts DESC LIMIT 1) s",
+        "SELECT * FROM a CROSS JOIN (SELECT 0.1 AS rate) p",
+        (
+            "SELECT * FROM a CROSS JOIN "
+            "(SELECT COALESCE(max(x), 0) AS mx, count(*) AS n FROM b) s"
+        ),
+        # conditions that use the columns of two sources link them
+        "SELECT * FROM a, b WHERE lower(a.email) = lower(b.email)",
+        "SELECT * FROM a JOIN b ON a.ts BETWEEN b.start_ts AND b.end_ts",
+        "SELECT * FROM a, b, c WHERE a.id = b.id AND b.id = c.id",
+        (
+            "WITH m AS (SELECT max(x) AS mx FROM t) "
+            "SELECT * FROM a, m, b WHERE a.x = m.mx AND b.y = m.mx"
+        ),
+        # a source that reads the columns of another source is linked to it
+        "SELECT * FROM t, unnest(t.arr) AS x",
+        (
+            "SELECT * FROM a CROSS JOIN LATERAL "
+            "(SELECT max(x) FROM b WHERE b.aid = a.id) s"
+        ),
+    ],
+)
+def test_cartesian_join_required_examples_not_reported(sql: str) -> None:
+    """
+    The examples that define what R1 must not report.
+    """
+    assert analyze_sql(sql, "postgresql", only("R1")).findings == []
+
+
+@pytest.mark.parametrize(
+    "sql, tables",
+    [
+        # two groups of sources that no condition links
+        (
+            "SELECT * FROM a, b, c, d WHERE a.id = b.id AND c.id = d.id",
+            ["a", "b", "c"],
+        ),
+        # conditions that don't link two sources
+        ("SELECT * FROM a JOIN b ON TRUE", ["a", "b"]),
+        ("SELECT * FROM a JOIN b ON 1 = 1", ["a", "b"]),
+        ("SELECT * FROM a LEFT JOIN b ON b.active", ["a", "b"]),
+        ("SELECT * FROM a, b WHERE a.id = a.parent_id", ["a", "b"]),
+        ("SELECT * FROM a, b WHERE a.id = b.id OR a.x = 1", ["a", "b"]),
+        ("SELECT * FROM a, b WHERE NOT (a.id = b.id)", ["a", "b"]),
+        ("SELECT * FROM a, b WHERE a.id <> b.id", ["a", "b"]),
+        (
+            "SELECT * FROM a, b WHERE a.id IN (SELECT c.id FROM c WHERE c.x = c.y)",
+            ["a", "b"],
+        ),
+        # sources that can return more than one row
+        (
+            "SELECT * FROM a CROSS JOIN (SELECT max(x) OVER () AS mx FROM b) s",
+            ["a", "s"],
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN "
+            "(SELECT max(x) AS mx, generate_series(1, 3) AS g FROM b) s",
+            ["a", "s"],
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN "
+            "(SELECT max(x) FROM b UNION ALL SELECT x FROM b) s",
+            ["a", "s"],
+        ),
+        (
+            "WITH RECURSIVE r AS "
+            "(SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) "
+            "SELECT * FROM a CROSS JOIN r",
+            ["a", "r"],
+        ),
+        # quoted names are case sensitive: these are tables, not the CTE
+        (
+            'WITH "M" AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN m',
+            ["a", "m"],
+        ),
+        (
+            'WITH m AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN "M"',
+            ["a", "M"],
+        ),
+        # a single row source doesn't excuse the product of the others
+        (
+            "WITH m AS (SELECT max(x) AS mx FROM t) "
+            "SELECT * FROM m CROSS JOIN a CROSS JOIN b",
+            ["m", "a", "b"],
+        ),
+        ("SELECT count(*) FROM a, b", ["a", "b"]),
+        # the blocks inside a statement are checked on their own
+        ("SELECT * FROM z WHERE x IN (SELECT a.x FROM a, b)", ["a", "b"]),
+        ("INSERT INTO z SELECT a.x FROM a, b", ["a", "b"]),
+        ("CREATE TABLE z AS SELECT a.x FROM a, b", ["a", "b"]),
+        ("SELECT * FROM a UNION ALL SELECT * FROM b, c", ["b", "c"]),
+        ("WITH m AS (SELECT max(a.x) FROM a, b) SELECT * FROM m", ["a", "b"]),
+    ],
+)
+def test_cartesian_join_required_examples_reported(
+    sql: str,
+    tables: list[str],
+) -> None:
+    """
+    The examples that define what R1 must report.
+    """
+    result = analyze_sql(sql, "postgresql", only("R1"))
+
+    assert [finding.detail for finding in result.findings] == [{"tables": tables}]
+
+
+def test_cartesian_join_with_a_repeated_name() -> None:
+    """
+    `FROM a, a` (rejected by most databases) is analyzed without errors.
+    """
+    result = analyze_sql("SELECT * FROM a, a", "postgresql", only("R1"))
+
+    assert [finding.detail for finding in result.findings] == [{"tables": ["a"]}]
+
+
+def _joined(sources: tuple[str, ...], conditions: list[str], syntax: str) -> str:
+    """
+    Write a query that joins the sources with the given syntax.
+
+    With ``"on"`` every condition goes to the ``ON`` clause of the last join, the
+    only one that can see all the sources.
+    """
+    where = ""
+    if syntax == "on":
+        joins = [f"JOIN {source} ON TRUE" for source in sources[1:-1]]
+        joins.append(f"JOIN {sources[-1]} ON {' AND '.join(conditions) or 'TRUE'}")
+        from_ = " ".join([sources[0], *joins])
+    else:
+        from_ = (", " if syntax == "comma" else " CROSS JOIN ").join(sources)
+        if conditions:
+            where = " WHERE " + " AND ".join(conditions)
+    # the query is made of the fixed fragments of the test parameters
+    return "SELECT 1 FROM " + from_ + where  # noqa: S608
+
+
+@pytest.mark.parametrize("syntax", ["comma", "cross", "on"])
+@pytest.mark.parametrize(
+    "sources, conditions, reported",
+    [
+        (["a", "b"], [], 1),
+        (["a", "b"], ["a.id = b.id"], 0),
+        (["a", "b", "c"], ["a.id = b.id"], 1),
+        (["a", "b", "c"], ["a.id = b.id", "b.k = c.k"], 0),
+        (["a", "b", "c", "d"], ["a.id = b.id", "c.id = d.id"], 1),
+        (["a", "b", "c", "d"], [], 3),
+        (["a", "(SELECT max(x) AS mx FROM t) m"], [], 0),
+        (["a", "(SELECT max(x) AS mx FROM t) m", "b"], [], 1),
+        (
+            ["a", "(SELECT max(x) AS mx FROM t) m", "b"],
+            ["a.x = m.mx", "b.y = m.mx"],
+            0,
+        ),
+        (["a", "(SELECT 1 AS one) o", "b", "c"], ["a.id = c.id"], 1),
+    ],
+)
+def test_cartesian_join_does_not_depend_on_order(
+    sources: list[str],
+    conditions: list[str],
+    reported: int,
+    syntax: str,
+) -> None:
+    """
+    The order of the sources and the join syntax don't change the outcome.
+    """
+    for order in itertools.permutations(sources):
+        sql = _joined(order, conditions, syntax)
+
+        assert len(analyze_sql(sql, "postgresql", only("R1")).findings) == reported, sql
+
+
+@pytest.mark.parametrize(
+    "engine, sql, reported",
+    [
+        # PostgreSQL folds unquoted names to lower case
+        (
+            "postgresql",
+            "WITH m AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN M",
+            False,
+        ),
+        (
+            "postgresql",
+            'WITH "m" AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN m',
+            False,
+        ),
+        (
+            "postgresql",
+            'WITH "M" AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN m',
+            True,
+        ),
+        # Snowflake folds them to upper case
+        (
+            "snowflake",
+            'WITH m AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN "M"',
+            False,
+        ),
+        (
+            "snowflake",
+            'WITH "M" AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN m',
+            False,
+        ),
+        (
+            "snowflake",
+            'WITH "m" AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN m',
+            True,
+        ),
+        # MySQL (as sqlglot reads it) compares names as they are written
+        (
+            "mysql",
+            "WITH m AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN M",
+            True,
+        ),
+        (
+            "mysql",
+            "WITH `m` AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN m",
+            False,
+        ),
+        # SQLite ignores the case, even in quoted names
+        (
+            "sqlite",
+            "WITH m AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN M",
+            False,
+        ),
+        (
+            "sqlite",
+            'WITH "M" AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN m',
+            False,
+        ),
+        # BigQuery CTE names aren't case sensitive
+        (
+            "bigquery",
+            "WITH m AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN M",
+            False,
+        ),
+        (
+            "bigquery",
+            "WITH `M` AS (SELECT max(x) AS mx FROM t) SELECT * FROM a CROSS JOIN m",
+            False,
+        ),
+        # a qualified name is a table, never a CTE
+        (
+            "postgresql",
+            "WITH m AS (SELECT max(x) AS mx FROM t) "
+            "SELECT * FROM a CROSS JOIN public.m",
+            True,
+        ),
+        (
+            "bigquery",
+            "WITH m AS (SELECT max(x) AS mx FROM t) "
+            "SELECT * FROM a CROSS JOIN dataset.m",
+            True,
+        ),
+        # column qualifiers follow the same rules: both columns are of `a`
+        ("postgresql", 'SELECT * FROM a AS "A", b WHERE "A".id = "A".parent_id', True),
+        ("snowflake", "SELECT * FROM a AS x, b WHERE X.id = X.parent_id", True),
+    ],
+)
+def test_cartesian_join_names_follow_the_dialect(
+    engine: str,
+    sql: str,
+    reported: bool,
+) -> None:
+    """
+    Names are compared with the rules of the dialect for case and quotes.
+    """
+    assert bool(analyze_sql(sql, engine, only("R1")).findings) == reported
 
 
 @pytest.mark.parametrize(
@@ -93,12 +379,12 @@ def test_default_rules() -> None:
         ("SELECT a.x FROM a CROSS JOIN b", "postgresql", ["a", "b"]),
         ("SELECT a.x FROM a JOIN b", "mysql", ["a", "b"]),
         ("SELECT a.x FROM a INNER JOIN b", "mysql", ["a", "b"]),
+        ("SELECT a.x FROM a INNER JOIN b ON TRUE", "postgresql", ["a", "b"]),
         # a filter on a single table doesn't connect the two tables
         ("SELECT a.x FROM a, b WHERE a.x = 1", "postgresql", ["a", "b"]),
         ("SELECT a.x FROM a, b WHERE a.x = a.y", "postgresql", ["a", "b"]),
         # an explicit CROSS JOIN needs a link just like a comma join
         ("SELECT a.x FROM a CROSS JOIN b WHERE a.x = 1", "postgresql", ["a", "b"]),
-        ("SELECT a.x FROM a CROSS JOIN b WHERE a.id > b.id", "postgresql", ["a", "b"]),
         (
             "SELECT a.x FROM a CROSS JOIN b CROSS JOIN c WHERE a.id = b.id",
             "postgresql",
@@ -112,7 +398,6 @@ def test_default_rules() -> None:
             "postgresql",
             ["orders", "customers"],
         ),
-        ("SELECT a.x FROM a, (SELECT 1 AS y) s", "postgresql", ["a", "s"]),
         ("SELECT a.x FROM a, (VALUES (1), (2)) v(y)", "postgresql", ["a", "v"]),
         # inside a CTE or a subquery
         (
@@ -125,9 +410,43 @@ def test_default_rules() -> None:
             "postgresql",
             ["a", "b"],
         ),
-        # non-equality conditions aren't join conditions for this rule
-        ("SELECT a.x FROM a, b WHERE a.id > b.id", "postgresql", ["a", "b"]),
         ("SELECT a.x FROM a STRAIGHT_JOIN b", "mysql", ["a", "b"]),
+        # negations don't link the tables
+        (
+            "SELECT a.x FROM a, b WHERE a.id IS DISTINCT FROM b.id",
+            "postgresql",
+            ["a", "b"],
+        ),
+        (
+            "SELECT a.x FROM a, b WHERE a.name NOT LIKE b.pattern",
+            "postgresql",
+            ["a", "b"],
+        ),
+        ("SELECT a.x FROM a, b WHERE a.id = b.id XOR a.x = 1", "mysql", ["a", "b"]),
+        # a condition inside a subquery doesn't link the tables of the query
+        (
+            "SELECT a.x FROM a, b "
+            "WHERE EXISTS (SELECT 1 FROM c WHERE c.a_id = a.id AND c.b_id = b.id)",
+            "postgresql",
+            ["a", "b"],
+        ),
+        # a correlated subquery: only `a` is linked to the outer query
+        (
+            "SELECT 1 FROM o WHERE EXISTS (SELECT 1 FROM a, b WHERE a.id = o.id)",
+            "postgresql",
+            ["a", "b"],
+        ),
+        # one condition with unqualified columns links two groups, not three
+        ("SELECT x FROM a, b, c WHERE id = other_id", "postgresql", ["a", "b", "c"]),
+        # a table function that reads no column of the other tables
+        ("SELECT a.x FROM a, generate_series(1, 3) g", "postgresql", ["a", "g"]),
+        (
+            "SELECT a.x FROM a CROSS JOIN UNNEST(ARRAY[1, 2]) AS u(v)",
+            "postgresql",
+            ["a", "u"],
+        ),
+        # an UNNEST of an unqualified column is linked to one table only
+        ("SELECT 1 FROM a, b, UNNEST(arr) AS u(v)", "postgresql", ["a", "b"]),
     ],
 )
 def test_cartesian_join_detected(sql: str, engine: str, tables: list[str]) -> None:
@@ -154,7 +473,6 @@ def test_cartesian_join_detected(sql: str, engine: str, tables: list[str]) -> No
         ("SELECT a.x FROM a JOIN b USING (id)", "postgresql"),
         ("SELECT a.x FROM a JOIN b ON a.id = b.id", "postgresql"),
         ("SELECT a.x FROM a LEFT JOIN b ON a.id = b.id", "postgresql"),
-        ("SELECT a.x FROM a INNER JOIN b ON TRUE", "postgresql"),
         # aliases are used as qualifiers
         (
             "SELECT o.id FROM orders o, customers c WHERE o.customer_id = c.id",
@@ -173,12 +491,24 @@ def test_cartesian_join_detected(sql: str, engine: str, tables: list[str]) -> No
             "SELECT a.x FROM a CROSS JOIN b JOIN c ON c.a_id = a.id AND c.b_id = b.id",
             "trino",
         ),
-        # unqualified columns: which table they belong to is unknown
+        # unqualified columns: which table they belong to is unknown, so each
+        # such condition is taken to link two groups of tables
         ("SELECT x FROM a, b WHERE id = other_id", "postgresql"),
         ("SELECT x FROM a, b WHERE a.id = other_id", "postgresql"),
+        ("SELECT x FROM a, b, c WHERE id = other_id AND k = other_k", "postgresql"),
         # expressions around the columns still link the tables
         ("SELECT a.x FROM a, b WHERE CAST(a.id AS TEXT) = LOWER(b.code)", "postgresql"),
         ("SELECT a.x FROM a, b WHERE a.id IS NOT DISTINCT FROM b.id", "postgresql"),
+        # so do range conditions and other comparisons
+        ("SELECT a.x FROM a, b WHERE a.id > b.id", "postgresql"),
+        ("SELECT a.x FROM a CROSS JOIN b WHERE a.id > b.id", "postgresql"),
+        ("SELECT a.x FROM a, b WHERE a.name LIKE b.pattern", "postgresql"),
+        # OR links the tables that every branch links
+        ("SELECT a.x FROM a, b WHERE a.id = b.id OR a.alt_id = b.id", "postgresql"),
+        (
+            "SELECT a.x FROM a, b WHERE (a.id = b.id AND a.k = b.k) OR a.y = b.y",
+            "postgresql",
+        ),
         # every comma-joined table is linked to another one
         ("SELECT a.x FROM a, b, c WHERE a.id = b.id AND b.k = c.k", "postgresql"),
         # the link comes from the ON clause of a later join
@@ -195,19 +525,30 @@ def test_cartesian_join_detected(sql: str, engine: str, tables: list[str]) -> No
         ("SELECT a.x FROM a, UNNEST(a.arr) AS u(x)", "postgresql"),
         ("SELECT a.x FROM a CROSS JOIN UNNEST(a.arr) AS u (x)", "trino"),
         ("SELECT a.x FROM a, jsonb_array_elements(a.data) AS e", "postgresql"),
-        ("SELECT a.x FROM a, generate_series(1, 3) g", "postgresql"),
         ("SELECT t.x FROM t ARRAY JOIN arr AS a", "clickhousedb"),
         ("SELECT t.x FROM tbl t, t.items AS item", "bigquery"),
         ("SELECT a.x FROM a CROSS APPLY fn(a.id) x", "mssql"),
+        ("SELECT t.x FROM t LATERAL VIEW explode(t.arr) e AS v", "hive"),
+        ("SELECT a.x FROM a, LATERAL FLATTEN(input => a.arr) f", "snowflake"),
+        ("SELECT a.x FROM a, TABLE(FLATTEN(input => a.arr)) f", "snowflake"),
+        # joins that never multiply the rows of the left side
+        ("SELECT a.x FROM a LEFT SEMI JOIN b ON b.flag", "spark"),
+        ("SELECT a.x FROM a ANTI JOIN b ON b.flag", "duckdb"),
+        ("SELECT a.x FROM a POSITIONAL JOIN b", "duckdb"),
+        (
+            "SELECT a.x FROM a ASOF JOIN b MATCH_CONDITION (a.ts >= b.ts) ON a.k = b.k",
+            "snowflake",
+        ),
         # a struct field: the qualifier of `e.payload.user_id` is `e`
         ("SELECT 1 FROM users u, events e WHERE e.payload.user_id = u.id", "trino"),
         ("SELECT 1 FROM events e, users u WHERE e.payload.user_id = u.id", "trino"),
         ("SELECT 1 FROM users u, events e WHERE e.payload.user_id = u.id", "bigquery"),
-        # two sources with the same name: which one a column means is unknown
+        # two tables with the same name: the schema tells them apart
         ("SELECT 1 FROM s1.t, s2.t WHERE s1.t.id = s2.t.id", "postgresql"),
-        # a column of a table that isn't a source of this query (correlated)
+        # linked through a table of the outer query
         (
-            "SELECT 1 FROM o WHERE EXISTS (SELECT 1 FROM a, b WHERE a.id = o.id)",
+            "SELECT 1 FROM o "
+            "WHERE EXISTS (SELECT 1 FROM a, b WHERE a.id = o.id AND b.id = o.id)",
             "postgresql",
         ),
         ("SELECT a.x FROM a", "postgresql"),
@@ -226,7 +567,8 @@ def test_cartesian_join_not_detected(sql: str, engine: str) -> None:
 
 def test_cartesian_join_reports_each_join() -> None:
     """
-    Every join without a condition gets its own finding.
+    Every group of tables that isn't linked to the ones before it gets its own
+    finding.
     """
     result = analyze_sql("SELECT a.x FROM a, b, c", "postgresql", only("R1"))
 
@@ -266,12 +608,18 @@ def test_cartesian_join_reports_each_join() -> None:
         ("SELECT a.x FROM a CROSS JOIN b WHERE a.id = b.id", []),
         ("SELECT a.x FROM a, (SELECT MAX(x) AS mx FROM t) m", []),
         ("SELECT a.x FROM a CROSS JOIN (SELECT MAX(x) AS mx FROM t) m", []),
+        ("SELECT a.x FROM (SELECT MAX(x) AS mx FROM t) m CROSS JOIN a", []),
         ("SELECT a.x FROM a CROSS JOIN (SELECT x FROM t) s", ["R1"]),
         (
             "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m",
             [],
         ),
         ("WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a, m", []),
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t), w AS (SELECT * FROM m) "
+            "SELECT a.x FROM w, a",
+            [],
+        ),
         ("WITH m AS (SELECT x FROM t) SELECT a.x FROM a CROSS JOIN m", ["R1"]),
     ],
 )
@@ -289,17 +637,22 @@ def test_cartesian_join_same_criteria_in_every_dialect(
 @pytest.mark.parametrize(
     "subquery",
     [
+        # an aggregate without GROUP BY returns one row
         "SELECT MAX(x) FROM t",
         "SELECT MAX(x) AS mx FROM t",
         "SELECT MIN(x) AS lo, MAX(x) AS hi, COUNT(*) AS n, AVG(x) AS mean FROM t",
         "SELECT SUM(x) AS total FROM t WHERE k = 1",
         "SELECT COUNT(DISTINCT x) AS n FROM t",
         "SELECT COUNT(*) AS n FROM t HAVING COUNT(*) > 0",
-        # expressions made of aggregates only
+        "SELECT 1 AS one FROM t HAVING COUNT(*) > 0",
+        # ... whatever else is selected next to the aggregate
         "SELECT COALESCE(MAX(x), 0) AS mx FROM t",
         "SELECT MAX(x) - MIN(x) AS span FROM t",
         "SELECT CAST(MAX(ts) AS DATE) AS last_day FROM t",
         "SELECT SUM(x) * 1.0 / COUNT(*) AS mean FROM t",
+        "SELECT MAX(x) AS mx, 1 AS one FROM t",
+        "SELECT k, MAX(x) AS mx FROM t",
+        "SELECT MAX(x) + y AS mx FROM t",
         # modifiers that wrap the aggregate
         "SELECT COUNT(*) FILTER (WHERE ok) AS n FROM t",
         "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) AS median FROM t",
@@ -308,6 +661,21 @@ def test_cartesian_join_same_criteria_in_every_dialect(
         # the aggregate reads from a join or from another subquery
         "SELECT COUNT(*) AS n FROM t JOIN u ON t.id = u.id",
         "SELECT MAX(x) AS mx FROM (SELECT x FROM t GROUP BY x) s",
+        # a row limit of one
+        "SELECT x FROM t ORDER BY ts DESC LIMIT 1",
+        "SELECT x FROM t LIMIT 1 OFFSET 5",
+        "SELECT x FROM t LIMIT 0",
+        "SELECT x FROM t FETCH FIRST ROW ONLY",
+        "SELECT x FROM t FETCH FIRST 1 ROWS ONLY",
+        "SELECT MAX(x) AS mx FROM t GROUP BY k LIMIT 1",
+        "SELECT x FROM t UNION ALL SELECT x FROM u LIMIT 1",
+        # no FROM clause
+        "SELECT 1 AS one",
+        "SELECT 0.1 AS rate, 'x' AS label",
+        "VALUES (1)",
+        # every source returns at most one row
+        "SELECT * FROM (SELECT MAX(x) AS mx FROM t) s",
+        "SELECT s.mx * 2 AS v FROM (SELECT MAX(x) AS mx FROM t) s, (SELECT 1 AS k) o",
     ],
 )
 @pytest.mark.parametrize(
@@ -315,13 +683,13 @@ def test_cartesian_join_same_criteria_in_every_dialect(
     [
         "SELECT a.x FROM a CROSS JOIN ({subquery}) m",
         "SELECT a.x FROM a, ({subquery}) m",
+        "SELECT a.x FROM ({subquery}) m, a",
         "SELECT a.x FROM a INNER JOIN b ON a.id = b.id CROSS JOIN ({subquery}) m",
     ],
 )
 def test_cartesian_join_with_single_row_subquery(template: str, subquery: str) -> None:
     """
-    R1 ignores a joined subquery that always returns one row: every selected
-    column is an aggregate and there is no GROUP BY.
+    R1 ignores a joined subquery that never returns more than one row.
     """
     sql = template.format(subquery=subquery)
 
@@ -333,15 +701,10 @@ def test_cartesian_join_with_single_row_subquery(template: str, subquery: str) -
     [
         "SELECT x FROM t",
         "SELECT * FROM t",
-        # a single row, but not an aggregate
-        "SELECT 1 AS one",
         # one row per group
         "SELECT MAX(x) AS mx FROM t GROUP BY k",
         "SELECT k, MAX(x) AS mx FROM t GROUP BY k",
-        # not every selected column is an aggregate
-        "SELECT k, MAX(x) AS mx FROM t",
-        "SELECT MAX(x) AS mx, 1 AS one FROM t",
-        "SELECT MAX(x) + y AS mx FROM t",
+        "SELECT k, SUM(x) AS s FROM (SELECT 1 AS k, 2 AS x) v GROUP BY ROLLUP (k)",
         # a window function returns one row per input row
         "SELECT MAX(x) OVER () AS mx FROM t",
         "SELECT COUNT(*) FILTER (WHERE ok) OVER () AS n FROM t",
@@ -351,6 +714,19 @@ def test_cartesian_join_with_single_row_subquery(template: str, subquery: str) -
         "SELECT MAX(x) AS v FROM t UNION ALL SELECT MIN(x) FROM t",
         # a function that isn't known to be an aggregate
         "SELECT my_function(x) AS v FROM t",
+        # functions that return many rows per call
+        "SELECT generate_series(1, 3) AS g",
+        "SELECT unnest(ARRAY[1, 2]) AS v",
+        "SELECT MAX(x) AS mx, unnest(ARRAY[1, 2]) AS v FROM t",
+        # an unknown function outside the aggregate may be one of them
+        "SELECT jsonb_array_elements(jsonb_agg(x)) AS v FROM t",
+        # limits that allow more than one row
+        "SELECT x FROM t LIMIT 2",
+        "SELECT x FROM t LIMIT ALL",
+        "SELECT x FROM t ORDER BY x FETCH FIRST 1 ROWS WITH TIES",
+        # one of the sources returns many rows
+        "SELECT x FROM (SELECT 1 AS x) s, t",
+        "VALUES (1), (2)",
     ],
 )
 @pytest.mark.parametrize(
@@ -362,8 +738,7 @@ def test_cartesian_join_with_single_row_subquery(template: str, subquery: str) -
 )
 def test_cartesian_join_with_other_subquery(template: str, subquery: str) -> None:
     """
-    R1 still reports subqueries that aren't made of aggregates only, even the
-    few that happen to return a single row.
+    R1 still reports subqueries that can return more than one row.
     """
     sql = template.format(subquery=subquery)
     result = analyze_sql(sql, "postgresql", only("R1"))
@@ -371,9 +746,65 @@ def test_cartesian_join_with_other_subquery(template: str, subquery: str) -> Non
     assert [finding.detail for finding in result.findings] == [{"tables": ["a", "m"]}]
 
 
+@pytest.mark.parametrize(
+    "sql, engine, reported",
+    [
+        (
+            "SELECT a.x FROM a CROSS JOIN (SELECT TOP 1 x FROM t ORDER BY x) m",
+            "mssql",
+            False,
+        ),
+        (
+            "SELECT a.x FROM a CROSS JOIN (SELECT TOP 1 PERCENT x FROM t ORDER BY x) m",
+            "mssql",
+            True,
+        ),
+        (
+            "SELECT a.x FROM a CROSS JOIN "
+            "(SELECT TOP 1 WITH TIES x FROM t ORDER BY x) m",
+            "mssql",
+            True,
+        ),
+        (
+            "SELECT a.x FROM a CROSS JOIN (SELECT x FROM t LIMIT 1) m",
+            "clickhousedb",
+            False,
+        ),
+        # one row for each value of `k`
+        (
+            "SELECT a.x FROM a CROSS JOIN (SELECT x FROM t LIMIT 1 BY k) m",
+            "clickhousedb",
+            True,
+        ),
+        ("SELECT a.x FROM a CROSS JOIN (SELECT COUNT(*) AS n FROM t) m", "hive", False),
+        (
+            "SELECT a.x FROM a CROSS JOIN (SELECT explode(arr) AS v FROM t) m",
+            "hive",
+            True,
+        ),
+        # SQLite `MAX(a, b)` is a scalar function, so the subquery has many rows
+        (
+            "SELECT a.x FROM a CROSS JOIN (SELECT MAX(x, y) AS v FROM t) m",
+            "sqlite",
+            True,
+        ),
+        ("SELECT a.x FROM a CROSS JOIN (SELECT MAX(x) AS v FROM t) m", "sqlite", False),
+    ],
+)
+def test_cartesian_join_single_row_by_dialect(
+    sql: str,
+    engine: str,
+    reported: bool,
+) -> None:
+    """
+    Row limits and functions are read with the syntax of each dialect.
+    """
+    assert bool(analyze_sql(sql, engine, only("R1")).findings) == reported
+
+
 def test_cartesian_join_single_row_subquery_edge_cases() -> None:
     """
-    The single row exception only covers the joined subquery itself.
+    A single row source only excuses itself.
     """
     # redundant parentheses around the subquery
     assert (
@@ -411,15 +842,6 @@ def test_cartesian_join_single_row_subquery_edge_cases() -> None:
     )
     assert [finding.detail for finding in result.findings] == [{"tables": ["b", "c"]}]
 
-    # only the joined side is checked: a single row source that comes first in
-    # the FROM clause doesn't excuse the table that is joined to it
-    result = analyze_sql(
-        "SELECT a.x FROM (SELECT MAX(x) AS mx FROM t) m CROSS JOIN a",
-        "postgresql",
-        only("R1"),
-    )
-    assert [finding.detail for finding in result.findings] == [{"tables": ["m", "a"]}]
-
     # UNPIVOT turns the single row into one row per column
     result = analyze_sql(
         "SELECT a.x FROM a CROSS JOIN (SELECT MAX(p) AS p, MAX(q) AS q FROM t) "
@@ -429,21 +851,21 @@ def test_cartesian_join_single_row_subquery_edge_cases() -> None:
     )
     assert len(result.findings) == 1
 
-    # a parenthesized join isn't a single row source, whatever it starts with
+    # the tables of a parenthesized join are sources of the query
     result = analyze_sql(
         "SELECT a.x FROM a CROSS JOIN ((SELECT MAX(x) AS mx FROM t) m CROSS JOIN b)",
         "postgresql",
         only("R1"),
     )
-    assert len(result.findings) == 2
-
-    # SQLite `MAX(a, b)` is a scalar function, so the subquery has many rows
+    assert [finding.detail for finding in result.findings] == [
+        {"tables": ["a", "m", "b"]}
+    ]
     result = analyze_sql(
-        "SELECT a.x FROM a CROSS JOIN (SELECT MAX(x, y) AS v FROM t) m",
-        "sqlite",
+        "SELECT a.x FROM a JOIN (b JOIN c ON b.id = c.id) ON a.id = b.id",
+        "postgresql",
         only("R1"),
     )
-    assert [finding.detail for finding in result.findings] == [{"tables": ["a", "m"]}]
+    assert result.findings == []
 
 
 @pytest.mark.parametrize(
@@ -451,11 +873,15 @@ def test_cartesian_join_single_row_subquery_edge_cases() -> None:
     [
         "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m",
         "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a, m",
+        "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM m CROSS JOIN a",
         "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m AS s",
         (
             "WITH m AS (SELECT MAX(x) AS mx FROM t) "
             "SELECT a.x FROM a JOIN b ON a.id = b.id CROSS JOIN m"
         ),
+        "WITH m AS (SELECT k, MAX(x) AS mx FROM t) SELECT a.x FROM a, m",
+        "WITH m AS (SELECT x FROM t ORDER BY x LIMIT 1) SELECT a.x FROM a, m",
+        "WITH v(x) AS (VALUES (1)) SELECT a.x FROM a CROSS JOIN v",
         # the name of a CTE isn't case sensitive
         "WITH M AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM a CROSS JOIN m",
         # redundant parentheses
@@ -465,6 +891,15 @@ def test_cartesian_join_single_row_subquery_edge_cases() -> None:
         (
             "WITH u AS (SELECT x FROM t), m AS (SELECT COUNT(*) AS n FROM u) "
             "SELECT u.x FROM u CROSS JOIN m"
+        ),
+        # a CTE that reads only from single row sources
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t), n AS (SELECT * FROM m) "
+            "SELECT a.x FROM a CROSS JOIN n"
+        ),
+        (
+            "WITH m AS (SELECT MAX(x) AS mx FROM t), n AS (SELECT mx * 2 AS v FROM m), "
+            "o AS (SELECT * FROM n) SELECT a.x FROM o, a"
         ),
         # joined in the body of a CTE that is defined after it
         (
@@ -511,15 +946,13 @@ def test_cartesian_join_with_single_row_cte(sql: str) -> None:
             "SELECT a.x FROM a CROSS JOIN m",
             ["a", "m"],
         ),
-        ("WITH m AS (SELECT k, MAX(x) AS mx FROM t) SELECT a.x FROM a, m", ["a", "m"]),
         (
             "WITH m AS (SELECT MAX(x) AS v FROM t UNION ALL SELECT MIN(x) FROM t) "
             "SELECT a.x FROM a CROSS JOIN m",
             ["a", "m"],
         ),
-        # a CTE that selects everything from a single row CTE isn't followed
         (
-            "WITH m AS (SELECT MAX(x) AS mx FROM t), n AS (SELECT * FROM m) "
+            "WITH m AS (SELECT x FROM t), n AS (SELECT * FROM m) "
             "SELECT a.x FROM a CROSS JOIN n",
             ["a", "n"],
         ),
@@ -546,11 +979,6 @@ def test_cartesian_join_with_single_row_cte(sql: str) -> None:
             "(WITH m AS (SELECT x FROM t) SELECT a.x FROM a CROSS JOIN m) s "
             "WHERE x > 1",
             ["a", "m"],
-        ),
-        # only the joined side is checked
-        (
-            "WITH m AS (SELECT MAX(x) AS mx FROM t) SELECT a.x FROM m CROSS JOIN a",
-            ["m", "a"],
         ),
     ],
 )
@@ -587,23 +1015,48 @@ def test_cartesian_join_single_row_cte_edge_cases() -> None:
     assert len(result.findings) == 1
 
 
-def test_cartesian_join_in_update() -> None:
+@pytest.mark.parametrize(
+    "sql, engine, tables",
+    [
+        # the table being changed is a source of the statement
+        (
+            "UPDATE t SET a = 1 FROM u, v WHERE t.id = u.id",
+            "postgresql",
+            ["t", "u", "v"],
+        ),
+        ("UPDATE t SET a = 1 FROM u", "postgresql", ["t", "u"]),
+        ("DELETE FROM t USING u", "postgresql", ["t", "u"]),
+        ("UPDATE a JOIN b ON TRUE SET a.x = 1", "mysql", ["a", "b"]),
+    ],
+)
+def test_cartesian_join_in_update_and_delete(
+    sql: str,
+    engine: str,
+    tables: list[str],
+) -> None:
     """
-    Joins in the FROM clause of an UPDATE use the WHERE clause of the UPDATE.
+    UPDATE and DELETE statements are checked like a SELECT.
     """
-    result = analyze_sql(
-        "UPDATE t SET a = 1 FROM u, v WHERE t.id = u.id",
-        "postgresql",
-        only("R1"),
-    )
-    assert [finding.detail["tables"] for finding in result.findings] == [["u", "v"]]
+    result = analyze_sql(sql, engine, only("R1"))
 
-    result = analyze_sql(
-        "UPDATE t SET a = 1 FROM u, v WHERE t.id = u.id AND u.k = v.k",
-        "postgresql",
-        only("R1"),
-    )
-    assert result.findings == []
+    assert [finding.detail for finding in result.findings] == [{"tables": tables}]
+
+
+@pytest.mark.parametrize(
+    "sql, engine",
+    [
+        ("UPDATE t SET a = 1 FROM u, v WHERE t.id = u.id AND u.k = v.k", "postgresql"),
+        ("DELETE FROM t USING u WHERE t.id = u.id", "postgresql"),
+        ("UPDATE a JOIN b ON a.id = b.id SET a.x = b.y", "mysql"),
+        ("DELETE a FROM a JOIN b ON a.id = b.id", "mysql"),
+        ("UPDATE t SET a = 1", "postgresql"),
+    ],
+)
+def test_cartesian_join_not_in_update_and_delete(sql: str, engine: str) -> None:
+    """
+    UPDATE and DELETE statements whose sources are linked aren't reported.
+    """
+    assert analyze_sql(sql, engine, only("R1")).findings == []
 
 
 # ---------------------------------------------------------------------------
@@ -1089,9 +1542,12 @@ def test_parse_failure(sql: str, engine: str) -> None:
     assert result.level == AnalysisLevel.INFO
 
 
-def test_failing_rule_does_not_fail_the_analysis(mocker: MockerFixture) -> None:
+def test_failing_rule_does_not_fail_the_analysis(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """
-    An unexpected error in one rule is skipped and the other rules still run.
+    An unexpected error in one rule is logged and the other rules still run.
     """
     mocker.patch.object(
         CartesianJoinRule,
@@ -1099,9 +1555,36 @@ def test_failing_rule_does_not_fail_the_analysis(mocker: MockerFixture) -> None:
         side_effect=RuntimeError("unexpected AST"),
     )
 
-    result = analyze_sql("SELECT * FROM a, b", "postgresql")
+    with caplog.at_level(logging.ERROR, logger="superset.sql.analyze"):
+        result = analyze_sql("SELECT * FROM a, b", "postgresql")
 
     assert rule_ids(result) == ["R2", "R3"]
+    assert "Query analysis rule R1 failed" in caplog.text
+
+
+def test_error_inside_a_rule_does_not_fail_the_analysis(
+    mocker: MockerFixture,
+) -> None:
+    """
+    An error deep inside R1, while it compares names, only drops R1.
+    """
+    mocker.patch(
+        "superset.sql.analyze._is_normalized",
+        side_effect=RuntimeError("unexpected AST"),
+    )
+
+    result = analyze_sql(
+        "SELECT * FROM a, b; UPDATE t SET x = 1",
+        "postgresql",
+        ALL_RULES_ON,
+    )
+
+    assert [(f.rule_id, f.statement_index) for f in result.findings] == [
+        ("R2", 0),
+        ("R3", 0),
+        ("R4", 0),
+        ("R5", 1),
+    ]
 
 
 def test_analysis_unavailable() -> None:

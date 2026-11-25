@@ -28,17 +28,19 @@ from __future__ import annotations
 
 import enum
 import functools
+import itertools
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
-from typing import Any, TypedDict
+from typing import Any, cast, TypedDict
 
 from flask_babel import gettext as __
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect, DialectType
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from superset.exceptions import SupersetParseError
-from superset.sql.parse import SQLScript, SQLStatement
+from superset.sql.parse import SQLGLOT_DIALECTS, SQLScript, SQLStatement
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,22 @@ logger = logging.getLogger(__name__)
 PARSE_RULE_ID = "PARSE"
 
 _LEVEL_ORDER = ("info", "warning", "danger")
+
+# join kinds whose right side only filters the left side, never adding rows
+_FILTERING_JOIN_KINDS = {"SEMI", "ANTI"}
+
+# join methods that pair the rows of both sides without a condition
+_PAIRING_JOIN_METHODS = {"NATURAL", "POSITIONAL", "ASOF"}
+
+# functions of a select list that can return many rows for each input row; an
+# unknown function might be one of them
+_SET_RETURNING = (exp.UDTF, exp.GenerateSeries, exp.Inline, exp.Anonymous)
+
+# conditions that never link two sources
+_NEGATIONS = (exp.Not, exp.NEQ, exp.NullSafeNEQ, exp.Xor)
+
+# `GROUP BY` modifiers that add rows of subtotals
+_SUBTOTALS = ("rollup", "cube", "grouping_sets", "totals")
 
 
 @functools.total_ordering
@@ -172,35 +190,25 @@ def _top_level_selects(node: exp.Expression) -> list[exp.Select]:
 def _source_name(source: exp.Expression) -> str:
     """
     Human readable name of a ``FROM``/``JOIN`` source.
+
+    A table is named after the table, other sources after their alias.
     """
-    if isinstance(source, exp.Table) and source.name:
+    if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
         return source.name
     return source.alias_or_name or "(subquery)"
 
 
-def _unique_nodes(nodes: list[exp.Expression]) -> list[exp.Expression]:
+def _enclosing_query(node: exp.Expression) -> exp.Expression | None:
     """
-    Remove repeated nodes (the same object) while keeping the original order.
+    Return the closest query around a node: a ``SELECT``, ``UPDATE`` or
+    ``DELETE``, which owns its joins and its ``WHERE`` clause.
     """
-    seen: set[int] = set()
-    unique = []
-    for node in nodes:
-        if id(node) not in seen:
-            seen.add(id(node))
-            unique.append(node)
-    return unique
-
-
-def _enclosing_query(join: exp.Join) -> exp.Expression | None:
-    """
-    Return the closest query that owns the join and its ``WHERE`` clause.
-    """
-    node = join.parent
-    while node is not None and not isinstance(
-        node, (exp.Select, exp.Update, exp.Delete)
+    parent = node.parent
+    while parent is not None and not isinstance(
+        parent, (exp.Select, exp.Update, exp.Delete)
     ):
-        node = node.parent
-    return node
+        parent = parent.parent
+    return parent
 
 
 def _own_joins(query: exp.Expression) -> list[exp.Join]:
@@ -219,6 +227,17 @@ def _unique(names: list[str]) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _is_within(node: exp.Expression | None, ancestor: exp.Expression) -> bool:
+    """
+    Check if a node is the ancestor or one of its descendants.
+    """
+    while node is not None:
+        if node is ancestor:
+            return True
+        node = node.parent
+    return False
+
+
 def _is_aggregate_call(node: exp.Expression) -> bool:
     """
     Check if a node is a call to an aggregate function.
@@ -234,21 +253,118 @@ def _is_aggregate_call(node: exp.Expression) -> bool:
     return isinstance(node, exp.AggFunc)
 
 
-def _is_aggregate_expression(expression: exp.Expression) -> bool:
+def _has_aggregate(select: exp.Select) -> bool:
     """
-    Check if a selected column is computed from aggregate functions only.
+    Check if the select list or ``HAVING`` calls an aggregate function.
 
-    ``MAX(x)``, ``COALESCE(MAX(x), 0)`` and ``MAX(x) - MIN(x)`` qualify. A column
-    outside an aggregate, a window function, a nested query and an expression
-    without any aggregate don't.
+    Window functions and nested queries are not looked into: ``MAX(x) OVER ()``
+    doesn't aggregate the query.
     """
-    has_aggregate = False
-    for node in expression.walk(prune=_is_aggregate_call):
-        if _is_aggregate_call(node):
-            has_aggregate = True
-        elif isinstance(node, (exp.Column, exp.Window, exp.Query)):
-            return False
-    return has_aggregate
+    having = select.args.get("having")
+    return any(
+        _is_aggregate_call(node)
+        for expression in [*select.expressions, *([having] if having else [])]
+        for node in expression.walk(
+            prune=lambda node: isinstance(node, (exp.Window, exp.Query))
+        )
+    )
+
+
+def _has_set_returning(select: exp.Select) -> bool:
+    """
+    Check if the select list calls a function that can return many rows, like
+    ``generate_series()`` or ``UNNEST()``. An unknown function might.
+    """
+    return any(
+        isinstance(node, _SET_RETURNING)
+        for expression in select.expressions
+        for node in expression.walk(
+            prune=lambda node: isinstance(node, (exp.Window, exp.Query))
+            or _is_aggregate_call(node)
+        )
+    )
+
+
+def _limited_to_one_row(query: exp.Expression) -> bool:
+    """
+    Check if a query ends with a row limit of one (or zero).
+
+    ``LIMIT 1``, ``TOP 1`` and ``FETCH FIRST ROW ONLY`` qualify. ``PERCENT``,
+    ``WITH TIES`` and ClickHouse ``LIMIT 1 BY`` (one row per group) don't.
+    """
+    limit = query.args.get("limit")
+    if isinstance(limit, exp.Limit) and not limit.expressions:
+        count = limit.expression
+    elif isinstance(limit, exp.Fetch):
+        # `FETCH FIRST ROW ONLY` has no count
+        count = limit.args.get("count") or exp.Literal.number(1)
+    else:
+        return False
+
+    options = limit.args.get("limit_options")
+    if options and (options.args.get("percent") or options.args.get("with_ties")):
+        return False
+    return isinstance(count, exp.Literal) and count.is_int and int(count.name) <= 1
+
+
+def _is_correlated(source: exp.Expression) -> bool:
+    """
+    Check if a source expands the rows of other sources: a ``LATERAL`` join,
+    ``UNNEST``, a table function or a ClickHouse ``ARRAY JOIN``.
+    """
+    if isinstance(source, exp.Table):
+        return not isinstance(source.this, exp.Identifier)
+    return not isinstance(source, (exp.Subquery, exp.Values))
+
+
+def _columns(condition: exp.Expression) -> list[exp.Column]:
+    """
+    Return the columns of a condition, leaving out those of nested queries.
+    """
+    return [
+        node
+        for node in condition.walk(prune=lambda node: isinstance(node, exp.Query))
+        if isinstance(node, exp.Column)
+    ]
+
+
+def _pairs(groups: list[set[int]]) -> set[frozenset[int]]:
+    """
+    Return the pairs of sources that some group links.
+    """
+    return {
+        frozenset(pair)
+        for group in groups
+        for pair in itertools.combinations(sorted(group), 2)
+    }
+
+
+def _combines_sources(statement: exp.Expression) -> bool:
+    """
+    Check if a statement reads from more than one source anywhere: a join, a
+    ``LATERAL`` or the ``FROM``/``USING`` clause of an ``UPDATE``/``DELETE``.
+    """
+    return statement.find(exp.Join, exp.Lateral) is not None or any(
+        _get_from(node) is not None or node.args.get("using")
+        for node in statement.find_all(exp.Update, exp.Delete)
+    )
+
+
+def _is_normalized(tree: exp.Expression, dialect: Dialect) -> bool:
+    """
+    Check if normalizing the identifiers for the dialect would leave every name
+    unchanged.
+
+    Each identifier is normalized on its own, without the context that a few
+    dialects (BigQuery) use to keep some names as they are. Without it the
+    check can only fail more often, never wrongly succeed.
+    """
+    names = {(node.this, node.quoted) for node in tree.find_all(exp.Identifier)}
+    return all(
+        dialect.normalize_identifier(exp.Identifier(this=name, quoted=quoted)).this
+        == name
+        for name, quoted in names
+    )
 
 
 def _find_cte(table: exp.Table) -> exp.CTE | None:
@@ -259,12 +375,15 @@ def _find_cte(table: exp.Table) -> exp.CTE | None:
     defined before it are searched. Without ``RECURSIVE`` the name of the CTE
     itself and the names of the ones that follow mean something else there; with
     it, not finding them only means the join is checked like a join to a table.
+
+    Names are compared as they are: the identifiers of the AST must be
+    normalized for the dialect first.
     """
-    # a qualified name is a table of that schema, never a CTE
-    if table.db or table.catalog:
+    # a qualified name is a table of that schema and a function isn't a CTE
+    if table.db or table.catalog or not isinstance(table.this, exp.Identifier):
         return None
 
-    name = table.name.lower()
+    name = table.name
     child: exp.Expression = table
     node = table.parent
     while node is not None:
@@ -281,7 +400,7 @@ def _find_cte(table: exp.Table) -> exp.CTE | None:
                 visible = with_.expressions
 
         for cte in visible:
-            if cte.alias.lower() == name:
+            if cte.alias == name:
                 return cte
         child, node = node, node.parent
     return None
@@ -318,205 +437,435 @@ class QueryRule(ABC):
         )
 
 
+@dataclass
+class _Block:
+    """
+    The row sources of a ``SELECT``, ``UPDATE`` or ``DELETE``.
+    """
+
+    # in the order they are written
+    sources: list[exp.Expression] = field(default_factory=list)
+    # the names that columns use to refer to the sources
+    names: dict[str, list[exp.Expression]] = field(default_factory=dict)
+    # the `WHERE`, `ON` and `MATCH_CONDITION` clauses
+    conditions: list[exp.Expression] = field(default_factory=list)
+    # sources paired by `USING`, `NATURAL JOIN` and similar joins
+    paired: list[tuple[exp.Expression, exp.Expression]] = field(default_factory=list)
+    # ids of the sources of semi and anti joins, which never add rows
+    filters: set[int] = field(default_factory=set)
+
+    def add(self, source: exp.Expression) -> None:
+        """
+        Add a source and the sources joined to it.
+
+        A parenthesized join, eg, ``(b JOIN c ON ...)``, isn't a source: its
+        tables are.
+        """
+        inner = source.this
+        if (
+            isinstance(source, exp.Subquery)
+            and isinstance(inner, (exp.Table, exp.Subquery))
+            and inner.args.get("joins")
+        ):
+            self.add(inner)
+            return
+
+        self.sources.append(source)
+        if name := source.alias_or_name:
+            self.names.setdefault(name, []).append(source)
+        # the joins of a parenthesized join hang off its first source
+        for join in source.args.get("joins") or []:
+            self.join(join)
+
+    def join(self, join: exp.Join) -> None:
+        """
+        Add the sources of a join and what the join tells about them.
+        """
+        previous = self.sources[-1] if self.sources else None
+        start = len(self.sources)
+        self.add(join.this)
+        joined = self.sources[start:]
+
+        self.conditions.extend(
+            condition
+            for key in ("on", "match_condition")
+            if (condition := join.args.get(key)) is not None
+        )
+        if str(join.args.get("kind") or "").upper() in _FILTERING_JOIN_KINDS:
+            self.filters.update(id(source) for source in joined)
+        method = str(join.args.get("method") or "").upper()
+        if previous is not None and (
+            join.args.get("using") or method in _PAIRING_JOIN_METHODS
+        ):
+            self.paired.append((previous, joined[0]))
+
+
+@dataclass
+class _Links:
+    """
+    The sources that a condition links, by id.
+
+    A condition with a column whose source is unknown adds a guess: the source
+    it does know (``None`` if none) is taken to be linked to one other group.
+    """
+
+    groups: list[set[int]] = field(default_factory=list)
+    guesses: list[int | None] = field(default_factory=list)
+
+
+class _Groups:
+    """
+    Groups of linked sources, by id.
+    """
+
+    def __init__(self) -> None:
+        self._parents: dict[int, int] = {}
+
+    def find(self, key: int) -> int:
+        """
+        Return the id that stands for the group of a source.
+        """
+        while (parent := self._parents.get(key, key)) != key:
+            key = parent
+        return key
+
+    def link(self, key: int, *others: int) -> None:
+        """
+        Merge the groups of the given sources.
+        """
+        for other in others:
+            if (root := self.find(other)) != (target := self.find(key)):
+                self._parents[root] = target
+
+    def leaders(
+        self,
+        sources: list[exp.Expression],
+        positions: list[int],
+    ) -> dict[int, int]:
+        """
+        Return the first of the positions in each group, keyed by group.
+
+        The positions must be sorted, so that groups come in the order of their
+        first source.
+        """
+        first: dict[int, int] = {}
+        for position in positions:
+            first.setdefault(self.find(id(sources[position])), position)
+        return first
+
+
+class _ProductAnalysis:
+    """
+    The R1 analysis of one statement.
+
+    Names are compared after normalizing the identifiers for the dialect, so
+    that they follow its rules for case and quotes. When that would change a
+    name, the analysis runs on a normalized copy of the AST. Findings use the
+    names as they are written.
+    """
+
+    def __init__(self, parsed: exp.Expression, engine: str) -> None:
+        # the mapping mixes `Dialects` members and dialect classes
+        dialect = Dialect.get_or_raise(cast(DialectType, SQLGLOT_DIALECTS.get(engine)))
+        self._parsed = parsed
+        self.tree = (
+            parsed
+            if _is_normalized(parsed, dialect)
+            else normalize_identifiers(parsed.copy(), dialect=dialect)
+        )
+        self._has_ctes = self.tree.find(exp.CTE) is not None
+        self._originals: dict[int, exp.Expression] = {}
+        self._blocks: dict[int, _Block] = {}
+        self._one_row: dict[int, bool] = {}
+
+    def name(self, source: exp.Expression) -> str:
+        """
+        Return the name of a source as it is written in the query.
+        """
+        if self.tree is not self._parsed and not self._originals:
+            self._originals = {
+                id(node): original
+                for node, original in zip(
+                    self.tree.walk(), self._parsed.walk(), strict=True
+                )
+            }
+        return _source_name(self._originals.get(id(source), source))
+
+    def block(self, query: exp.Expression) -> _Block:
+        """
+        Collect the sources of a ``SELECT``, ``UPDATE`` or ``DELETE``.
+        """
+        if (block := self._blocks.get(id(query))) is not None:
+            return block
+        block = self._blocks[id(query)] = _Block()
+
+        if isinstance(query, (exp.Update, exp.Delete)) and query.this:
+            block.add(query.this)
+        if (from_ := _get_from(query)) is not None:
+            block.add(from_.this)
+        for source in query.args.get("using") or []:
+            block.add(source)
+        for join in query.args.get("joins") or []:
+            block.join(join)
+        # Hive `LATERAL VIEW`
+        for lateral in query.args.get("laterals") or []:
+            block.add(lateral)
+        if (where := query.args.get("where")) is not None:
+            block.conditions.append(where.this)
+        return block
+
+    def at_most_one_row(self, source: exp.Expression) -> bool:
+        """
+        Check if a source never returns more than one row.
+
+        A source is taken to return many rows unless this can be proven.
+        """
+        key = id(source)
+        if key not in self._one_row:
+            # reads `False` if the source is reached again while it is checked
+            self._one_row[key] = False
+            self._one_row[key] = self._prove_one_row(source)
+        return self._one_row[key]
+
+    def _prove_one_row(self, source: exp.Expression) -> bool:
+        if source.args.get("pivots"):
+            # UNPIVOT turns a row into many
+            return False
+        if isinstance(source, exp.Table):
+            # a CTE is checked through its body; tables and functions have rows
+            cte = _find_cte(source) if self._has_ctes else None
+            return cte is not None and self.at_most_one_row(cte.this)
+        if isinstance(source, exp.Lateral):
+            return isinstance(source.this, exp.Subquery) and self.at_most_one_row(
+                source.this
+            )
+        if isinstance(source, exp.Values):
+            return len(source.expressions) <= 1
+        if not isinstance(source, exp.Query):
+            # UNNEST, a table function, the expression of an ARRAY JOIN
+            return False
+        if _limited_to_one_row(source):
+            return True
+        if isinstance(source, exp.Subquery):
+            return self.at_most_one_row(source.this)
+        # a set operation returns the rows of all its branches
+        return isinstance(source, exp.Select) and self._select_one_row(source)
+
+    def _select_one_row(self, select: exp.Select) -> bool:
+        """
+        Check if a ``SELECT`` never returns more than one row.
+
+        That's the case of an aggregate without ``GROUP BY``, and of a query
+        whose sources all return at most one row, unless the select list calls a
+        function that returns many rows.
+        """
+        if _has_set_returning(select):
+            return False
+        group = select.args.get("group")
+        if group is None and _has_aggregate(select):
+            return True
+        if select.args.get("connect") or (
+            group is not None and any(group.args.get(key) for key in _SUBTOTALS)
+        ):
+            # `CONNECT BY` and subtotals add rows
+            return False
+        block = self.block(select)
+        return all(
+            id(source) in block.filters or self.at_most_one_row(source)
+            for source in block.sources
+        )
+
+    def unlinked(self, query: exp.Expression) -> list[int]:
+        """
+        Return the positions of the sources to report in a query.
+
+        The sources that may return many rows are grouped by what links them,
+        directly or through other sources. The first source of every group but
+        the first one is reported.
+        """
+        block = self.block(query)
+        many = [
+            position
+            for position, source in enumerate(block.sources)
+            if id(source) not in block.filters and not self.at_most_one_row(source)
+        ]
+        if len(many) < 2:
+            return []
+
+        groups = _Groups()
+        for known in self._link(block, query, groups):
+            # a guess links the group of the source it knows to the first other
+            # group, or the first two groups when it knows none
+            roots = list(groups.leaders(block.sources, many))
+            if known is None:
+                groups.link(*roots[:2])
+            else:
+                own = groups.find(known)
+                groups.link(own, *[root for root in roots if root != own][:1])
+        return list(groups.leaders(block.sources, many).values())[1:]
+
+    def _link(
+        self,
+        block: _Block,
+        query: exp.Expression,
+        groups: _Groups,
+    ) -> list[int | None]:
+        """
+        Merge the groups of the sources that the query links: by conditions, by
+        ``USING`` and similar joins, and by correlated sources that read the
+        columns of another source.
+
+        Returns the guesses left by columns whose source is unknown.
+        """
+        guesses: list[int | None] = []
+        for condition in block.conditions:
+            links = self._links(condition, query)
+            for group in links.groups:
+                groups.link(*group)
+            guesses.extend(links.guesses)
+        for left, right in block.paired:
+            groups.link(id(left), id(right))
+        for source in filter(_is_correlated, block.sources):
+            owners, unknown = self._read_sources(source, query)
+            groups.link(id(source), *owners)
+            if unknown and not owners:
+                guesses.append(id(source))
+        return guesses
+
+    def _links(self, condition: exp.Expression, query: exp.Expression) -> _Links:
+        """
+        Find the sources that a condition links.
+
+        A condition links the sources whose columns it uses. ``AND`` keeps the
+        links of both sides, ``OR`` only those that every branch makes, and
+        negations link nothing.
+        """
+        condition = condition.unnest()
+        if isinstance(condition, exp.And):
+            left = self._links(condition.left, query)
+            right = self._links(condition.right, query)
+            return _Links(left.groups + right.groups, left.guesses + right.guesses)
+        if isinstance(condition, exp.Or):
+            left = self._links(condition.left, query)
+            right = self._links(condition.right, query)
+            common = _pairs(left.groups) & _pairs(right.groups)
+            return _Links(groups=[set(pair) for pair in common])
+        if isinstance(condition, _NEGATIONS):
+            return _Links()
+
+        owners = [self._owner(column, query) for column in _columns(condition)]
+        known = {id(owner) for owner in owners if owner is not None}
+        if len(known) > 1:
+            return _Links(groups=[known])
+        if len(owners) > 1 and any(owner is None for owner in owners):
+            return _Links(guesses=[next(iter(known), None)])
+        return _Links()
+
+    def _owner(
+        self,
+        column: exp.Column,
+        query: exp.Expression,
+    ) -> exp.Expression | None:
+        """
+        Find the source that a qualified column belongs to.
+
+        The sources of the query come first, then those of the queries around
+        it (a correlated reference). The qualifier can also be the first part of
+        a struct field, eg, ``e`` in ``e.payload.user_id``. Returns ``None``
+        when it can't be told: no qualifier, a qualifier that names two
+        sources, or one that names none.
+        """
+        if not column.table:
+            return None
+
+        qualifiers = [column.table, column.db, column.catalog]
+        scope: exp.Expression | None = query
+        while scope is not None:
+            names = self.block(scope).names
+            for position, qualifier in enumerate(qualifiers):
+                candidates = names.get(qualifier, []) if qualifier else []
+                if position == 0 and len(candidates) > 1 and column.db:
+                    # `s1.t.id` with the sources `s1.t` and `s2.t`
+                    candidates = [
+                        candidate
+                        for candidate in candidates
+                        if isinstance(candidate, exp.Table)
+                        and not candidate.alias
+                        and candidate.db == column.db
+                    ]
+                if len(candidates) == 1:
+                    return candidates[0]
+                if candidates:
+                    return None
+            scope = _enclosing_query(scope)
+        return None
+
+    def _read_sources(
+        self,
+        source: exp.Expression,
+        query: exp.Expression,
+    ) -> tuple[set[int], bool]:
+        """
+        Find the sources whose columns a correlated source reads.
+
+        Returns their ids, and whether it reads a column of the query whose
+        source can't be told. Inside a ``LATERAL`` subquery only columns of
+        sources outside of it count.
+        """
+        owners: set[int] = set()
+        unknown = False
+        for column in source.find_all(exp.Column):
+            scope = _enclosing_query(column)
+            owner = self._owner(column, scope) if scope is not None else None
+            if owner is None:
+                unknown = unknown or scope is query
+            elif not _is_within(owner, source):
+                owners.add(id(owner))
+        return owners, unknown
+
+
 class CartesianJoinRule(QueryRule):
     """
-    R1: a join without a join condition, which produces a Cartesian product.
+    R1: a query that multiplies the rows of sources that nothing links.
 
-    Comma joins, ``JOIN`` without ``ON`` and explicit ``CROSS JOIN`` are judged
-    alike in every dialect: the join is reported unless an equality predicate
-    links the joined table to another one, or the joined subquery or CTE never
-    returns more than one row.
+    Every ``SELECT``, ``UPDATE`` and ``DELETE`` is checked on its own, in two
+    steps:
+
+    1. A source (table, subquery, CTE, table function) that provably returns at
+       most one row is set aside: it can't multiply the others.
+    2. The other sources are grouped by the conditions that use the columns of
+       two of them. More than one group is a Cartesian product.
+
+    The order of the sources and the join syntax (comma, ``CROSS JOIN``,
+    ``JOIN ... ON``) don't change the outcome.
     """
 
     rule_id = "R1"
     default_level = AnalysisLevel.DANGER
 
-    # join methods that pair rows without needing ``ON``/``USING``
-    conditionless_methods = {"NATURAL", "POSITIONAL", "ASOF"}
-
     def check(self, statement: SQLStatement, index: int) -> list[Finding]:
         parsed = statement._parsed  # pylint: disable=protected-access
-
-        findings = []
-        for join in parsed.find_all(exp.Join):
-            if (
-                not self._is_candidate(join)
-                or self._is_single_row(join.this)
-                or self._is_linked(join)
-            ):
-                continue
-
-            table = _source_name(join.this)
-            tables = _unique(
-                [_source_name(source) for source in self._preceding_sources(join)]
-                + [table]
-            )
-            findings.append(
-                self.finding(
-                    index,
-                    __(
-                        '"%(table)s" is joined without a join condition, which '
-                        "produces a Cartesian product.",
-                        table=table,
-                    ),
-                    tables=tables,
-                )
-            )
-        return findings
-
-    def _is_candidate(self, join: exp.Join) -> bool:
-        """
-        Check if the join combines two row sources without any join condition.
-
-        Correlated joins (``LATERAL``, ``UNNEST``, table functions, ClickHouse
-        ``ARRAY JOIN``) are skipped because they expand rows of the left side
-        instead of multiplying two independent tables.
-        """
-        if join.args.get("on") or join.args.get("using"):
-            return False
-        if join.args.get("match_condition"):
-            return False
-        if str(join.args.get("method") or "").upper() in self.conditionless_methods:
-            return False
-
-        target = join.this
-        if isinstance(target, exp.Table):
-            # a function in the FROM clause, eg, `generate_series(1, 3)`
-            return isinstance(target.this, exp.Identifier)
-        return isinstance(target, (exp.Subquery, exp.Values))
-
-    @staticmethod
-    def _is_single_row(source: exp.Expression) -> bool:
-        """
-        Check if a joined subquery or CTE never returns more than one row.
-
-        That is the case when every selected column is an aggregate and there is
-        no ``GROUP BY``, eg, ``(SELECT MAX(x) FROM t)``. Joining it never
-        multiplies the rows of the other side. A table name is followed to the
-        CTE it refers to.
-        """
-        query: exp.Expression | None = source
-        while isinstance(query, (exp.Subquery, exp.Table)):
-            # a parenthesized join or an `UNPIVOT` can return more rows
-            if query.args.get("joins") or query.args.get("pivots"):
-                return False
-            if isinstance(query, exp.Table):
-                cte = _find_cte(query)
-                query = cte.this if cte else None
-            else:
-                query = query.this
-
-        if not isinstance(query, exp.Select) or query.args.get("group"):
-            return False
-        return bool(query.expressions) and all(
-            _is_aggregate_expression(expression) for expression in query.expressions
-        )
-
-    @staticmethod
-    def _preceding_sources(join: exp.Join) -> list[exp.Expression]:
-        """
-        Return the sources on the left side of the join, in order.
-        """
-        parent = join.parent
-        if parent is None:
+        if not _combines_sources(parsed):
             return []
 
-        sources: list[exp.Expression] = []
-        if from_ := _get_from(parent):
-            sources.append(from_.this)
-        elif isinstance(parent, (exp.Table, exp.Subquery)):
-            # nested join, eg, `FROM (a CROSS JOIN b)`: joins hang off the table
-            sources.append(parent)
-
-        for sibling in parent.args.get("joins") or []:
-            if sibling is join:
-                break
-            sources.append(sibling.this)
-        return sources
-
-    def _conditions(self, query: exp.Expression) -> Iterator[exp.Expression]:
-        """
-        Yield equality predicates of a query: its ``WHERE`` clause and the ``ON``
-        clauses of its own joins. Nested subqueries are not searched.
-        """
-        clauses = [query.args.get("where")]
-        clauses.extend(other.args.get("on") for other in _own_joins(query))
-        for clause in clauses:
-            if clause is None:
-                continue
-            for node in clause.walk(prune=lambda n: isinstance(n, exp.Select)):
-                if isinstance(node, (exp.EQ, exp.NullSafeEQ)):
-                    yield node
-
-    @staticmethod
-    def _source_keys(query: exp.Expression) -> list[str]:
-        """
-        Return the names that columns can use to refer to the sources of a query.
-        """
-        sources: list[exp.Expression] = []
-        if from_ := _get_from(query):
-            sources.append(from_.this)
-        if isinstance(query, (exp.Update, exp.Delete)) and query.this:
-            sources.append(query.this)
-        for join in _own_joins(query):
-            sources.append(join.this)
-            # nested join, eg, `FROM (a CROSS JOIN b)`: joins hang off the table
-            if isinstance(join.parent, exp.Table):
-                sources.append(join.parent)
-
-        keys = [source.alias_or_name.lower() for source in _unique_nodes(sources)]
-        return [key for key in keys if key]
-
-    @staticmethod
-    def _column_source(column: exp.Column, sources: set[str]) -> str:
-        """
-        Return the source a column belongs to, or "" when it can't be told.
-
-        The qualifier isn't always in the table part: a struct field such as
-        `e.payload.user_id` is parsed with `payload` as its table and `e` as its
-        schema.
-        """
-        for part in (column.table, column.db, column.catalog):
-            if part and part.lower() in sources:
-                return part.lower()
-        return ""
-
-    def _is_linked(self, join: exp.Join) -> bool:
-        """
-        Check if an equality predicate connects the joined table to another one.
-
-        When there is no way of telling which table a column belongs to (no
-        qualifier, or two sources with the same name), any equality between
-        columns counts as a link. This favors missing a Cartesian product over
-        reporting a false one.
-        """
-        query = _enclosing_query(join)
-        if query is None:
-            return False
-
-        keys = self._source_keys(query)
-        sources = set(keys)
-        joined = join.this.alias_or_name.lower()
-        ambiguous = keys.count(joined) > 1
-
-        for condition in self._conditions(query):
-            left = {
-                self._column_source(column, sources)
-                for column in condition.this.find_all(exp.Column)
-            }
-            right = {
-                self._column_source(column, sources)
-                for column in condition.expression.find_all(exp.Column)
-            }
-            if not left or not right:
-                continue
-            if ambiguous or "" in left or "" in right:
-                return True
-            if (joined in left and right - {joined}) or (
-                joined in right and left - {joined}
-            ):
-                return True
-        return False
+        analysis = _ProductAnalysis(parsed, statement.engine)
+        findings = []
+        for query in analysis.tree.find_all(exp.Select, exp.Update, exp.Delete):
+            sources = analysis.block(query).sources
+            for position in analysis.unlinked(query):
+                names = [analysis.name(source) for source in sources[: position + 1]]
+                findings.append(
+                    self.finding(
+                        index,
+                        __(
+                            '"%(table)s" is joined without a join condition, which '
+                            "produces a Cartesian product.",
+                            table=names[-1],
+                        ),
+                        tables=_unique(names),
+                    )
+                )
+        return findings
 
 
 class MissingWhereRule(QueryRule):
