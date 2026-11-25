@@ -217,7 +217,7 @@ def test_cartesian_join_with_a_repeated_name() -> None:
     """
     result = analyze_sql("SELECT * FROM a, a", "postgresql", only("R1"))
 
-    assert [finding.detail for finding in result.findings] == [{"tables": ["a"]}]
+    assert [finding.detail for finding in result.findings] == [{"tables": ["a", "a"]}]
 
 
 def _joined(sources: tuple[str, ...], conditions: list[str], syntax: str) -> str:
@@ -423,10 +423,9 @@ def test_cartesian_join_names_follow_the_dialect(
             ["a", "b"],
         ),
         ("SELECT a.x FROM a, b WHERE a.id = b.id XOR a.x = 1", "mysql", ["a", "b"]),
-        # a condition inside a subquery doesn't link the tables of the query
+        # a subquery that reads only one of the tables doesn't link them
         (
-            "SELECT a.x FROM a, b "
-            "WHERE EXISTS (SELECT 1 FROM c WHERE c.a_id = a.id AND c.b_id = b.id)",
+            "SELECT a.x FROM a, b WHERE EXISTS (SELECT 1 FROM c WHERE c.a_id = a.id)",
             "postgresql",
             ["a", "b"],
         ),
@@ -1016,6 +1015,228 @@ def test_cartesian_join_single_row_cte_edge_cases() -> None:
 
 
 @pytest.mark.parametrize(
+    "sql, engine, expected",
+    [
+        # the target of a T-SQL UPDATE or a MySQL DELETE names an item of FROM
+        ("UPDATE o SET o.x = 1 FROM orders AS o WHERE o.flag = 1", "mssql", []),
+        (
+            "UPDATE t SET t.col = s.col "
+            "FROM dbo.target t INNER JOIN dbo.source s ON t.id = s.id",
+            "mssql",
+            [],
+        ),
+        (
+            "UPDATE orders SET status = c.status "
+            "FROM orders JOIN customers c ON orders.cid = c.id",
+            "mssql",
+            [],
+        ),
+        (
+            "UPDATE orders SET status = c.status "
+            "FROM orders o2 JOIN customers c ON o2.cid = c.id",
+            "mssql",
+            [],
+        ),
+        (
+            "DELETE FROM o USING orders AS o JOIN customers AS c ON o.cid = c.id",
+            "mysql",
+            [],
+        ),
+        (
+            "UPDATE o SET o.x = 1 FROM orders AS o CROSS JOIN customers c",
+            "mssql",
+            [["orders", "customers"]],
+        ),
+        # ... while in PostgreSQL it is a second copy of the table
+        (
+            "UPDATE orders SET status = 'x' FROM orders o2, customers c "
+            "WHERE o2.cid = c.id",
+            "postgresql",
+            [["orders", "orders"]],
+        ),
+        # a correlated subquery that reads two tables links them
+        (
+            "SELECT * FROM customers c JOIN orders o "
+            "ON o.id = (SELECT max(o2.id) FROM orders o2 WHERE o2.cid = c.id)",
+            "postgresql",
+            [],
+        ),
+        (
+            "SELECT * FROM customers c LEFT JOIN orders o ON o.id = "
+            "(SELECT o2.id FROM orders o2 WHERE o2.customer_id = c.id "
+            "ORDER BY o2.created_at DESC LIMIT 1)",
+            "mysql",
+            [],
+        ),
+        (
+            "SELECT * FROM a, b "
+            "WHERE EXISTS (SELECT 1 FROM c WHERE c.a_id = a.id AND c.b_id = b.id)",
+            "postgresql",
+            [],
+        ),
+        # ... unless it is negated
+        (
+            "SELECT * FROM a, b "
+            "WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.a_id = a.id AND c.b_id = b.id)",
+            "postgresql",
+            [["a", "b"]],
+        ),
+        # USING and NATURAL pair with the closest source that may have many rows
+        (
+            "SELECT * FROM orders o "
+            "CROSS JOIN (SELECT max(dt) AS asof FROM snapshots) m "
+            "JOIN order_items i USING (order_id)",
+            "postgresql",
+            [],
+        ),
+        (
+            "SELECT * FROM (SELECT max(dt) AS asof FROM snapshots) m "
+            "CROSS JOIN orders o JOIN order_items i USING (order_id)",
+            "postgresql",
+            [],
+        ),
+        (
+            "SELECT * FROM orders o CROSS JOIN (SELECT 1 AS one) k "
+            "NATURAL JOIN order_items i",
+            "postgresql",
+            [],
+        ),
+        # an anti join keeps the rows that its condition doesn't match
+        (
+            "SELECT u.id, p.id FROM users u CROSS JOIN products p "
+            "LEFT ANTI JOIN purchases x ON x.user_id = u.id AND x.product_id = p.id",
+            "spark",
+            [["users", "products"]],
+        ),
+        (
+            "SELECT u.id, p.id FROM users u CROSS JOIN products p "
+            "ANTI JOIN purchases x ON x.user_id = u.id AND x.product_id = p.id",
+            "duckdb",
+            [["users", "products"]],
+        ),
+        (
+            "SELECT u.id, p.id FROM users u CROSS JOIN products p "
+            "LEFT SEMI JOIN purchases x ON x.user_id = u.id AND x.product_id = p.id",
+            "spark",
+            [],
+        ),
+        # a LEFT or FULL join keeps its left side whole: its condition only links
+        # the right side to one source of the left side
+        (
+            "SELECT * FROM orders o CROSS JOIN customers c "
+            "LEFT JOIN regions r ON o.cid = c.id AND r.id = c.rid",
+            "postgresql",
+            [["orders", "customers"]],
+        ),
+        (
+            "SELECT * FROM orders o CROSS JOIN customers c "
+            "FULL JOIN regions r ON o.cid = c.id AND r.id = c.rid",
+            "postgresql",
+            [["orders", "customers"]],
+        ),
+        (
+            "SELECT * FROM orders o JOIN customers c "
+            "LEFT JOIN regions r ON o.cid = c.id AND r.id = c.rid",
+            "mysql",
+            [["orders", "customers"]],
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN b "
+            "LEFT JOIN c ON c.a_id = a.id AND c.b_id = b.id",
+            "postgresql",
+            [["a", "b"]],
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN b LEFT JOIN LATERAL "
+            "(SELECT * FROM x WHERE x.a_id = a.id AND x.b_id = b.id) l ON TRUE",
+            "postgresql",
+            [["a", "b"]],
+        ),
+        (
+            "SELECT * FROM a LEFT JOIN b ON b.a_id = a.id LEFT JOIN c ON c.b_id = b.id",
+            "postgresql",
+            [],
+        ),
+        (
+            "SELECT * FROM a JOIN b ON a.id = b.a_id "
+            "LEFT JOIN c ON c.a_id = a.id AND c.b_id = b.id",
+            "postgresql",
+            [],
+        ),
+        (
+            "SELECT * FROM a LEFT JOIN b ON a.id = b.a_id AND a.kind = 'x'",
+            "postgresql",
+            [],
+        ),
+        # a RIGHT join drops the rows of the left side that don't match
+        (
+            "SELECT * FROM a CROSS JOIN b "
+            "RIGHT JOIN c ON c.a_id = a.id AND c.b_id = b.id",
+            "postgresql",
+            [],
+        ),
+        # the row of the enclosing query is one source, whichever table it is
+        (
+            "SELECT * FROM a, x WHERE a.id = x.id "
+            "AND EXISTS (SELECT 1 FROM b, c WHERE b.k = a.k AND c.k = x.k)",
+            "postgresql",
+            [],
+        ),
+        # OR links the sources that every branch connects
+        (
+            "SELECT * FROM orders o, customers c, regions r "
+            "WHERE (o.cid = c.id AND c.region = r.id) "
+            "OR (o.cid = c.id AND o.region = r.id)",
+            "postgresql",
+            [],
+        ),
+        # more single row sources
+        (
+            "SELECT * FROM big CROSS JOIN (SELECT sum(count(*)) OVER () AS n FROM t) s",
+            "postgresql",
+            [],
+        ),
+        (
+            "SELECT * FROM big CROSS JOIN (SELECT x FROM t LIMIT (1)) s",
+            "postgresql",
+            [],
+        ),
+        ("SELECT * FROM t CROSS JOIN (SELECT sysdate AS d FROM dual) n", "oracle", []),
+        ("SELECT * FROM t CROSS JOIN (SELECT 1 AS one FROM DUAL) n", "mysql", []),
+        # names: the reported source comes last, unnamed sources show their SQL
+        (
+            "SELECT * FROM orders o1 JOIN items i1 ON o1.id = i1.oid, orders o2",
+            "postgresql",
+            [["orders", "items", "orders"]],
+        ),
+        ("SELECT * FROM s1.orders, s2.orders", "postgresql", [["orders", "orders"]]),
+        (
+            "SELECT * FROM t, generate_series(1, 3)",
+            "postgresql",
+            [["t", "GENERATE_SERIES(1, 3)"]],
+        ),
+        (
+            "SELECT * FROM t, UNNEST(ARRAY[1, 2])",
+            "postgresql",
+            [["t", "UNNEST(ARRAY[1, 2])"]],
+        ),
+        ("SELECT * FROM ((a)), b", "postgresql", [["a", "b"]]),
+    ],
+)
+def test_cartesian_join_review_cases(
+    sql: str,
+    engine: str,
+    expected: list[list[str]],
+) -> None:
+    """
+    Cases found by a black-box review of R1 (2026-11-25).
+    """
+    result = analyze_sql(sql, engine, only("R1"))
+
+    assert [finding.detail["tables"] for finding in result.findings] == expected
+
+
+@pytest.mark.parametrize(
     "sql, engine, tables",
     [
         # the table being changed is a source of the statement
@@ -1540,6 +1761,22 @@ def test_parse_failure(sql: str, engine: str) -> None:
     assert finding.detail["error"]
     assert result.statement_count == 0
     assert result.level == AnalysisLevel.INFO
+
+
+def test_deeply_nested_query_is_not_an_error() -> None:
+    """
+    A query that the parser can't handle (too deeply nested) gets a PARSE
+    finding instead of an error.
+    """
+    sql = "SELECT 1"
+    for _ in range(200):
+        # the query is made of fixed fragments
+        sql = "SELECT * FROM (" + sql + ") s"  # noqa: S608
+
+    result = analyze_sql(sql, "postgresql")
+
+    assert rule_ids(result) == [PARSE_RULE_ID]
+    assert result.findings[0].detail["error"]
 
 
 def test_failing_rule_does_not_fail_the_analysis(
