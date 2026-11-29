@@ -3,6 +3,7 @@
 작성: 2026-11-24 03:30 KST (작업 01:50 ~ 03:30)
 갱신: 2026-11-24 09:42 KST — 아침에 받은 결정 두 가지를 반영했다. 15:15 KST — 요청에 따라 R1 예외에 CTE를 넣었다. 두 갱신의 내용은 10절에 있고, 바뀐 곳은 R1 판정(백엔드만), 테스트 수, 8·9절이다. 프론트엔드 파일은 건드리지 않았다.
 갱신: 2026-11-25 — R1 판정 방식을 다시 짰다(11절). 바뀐 곳은 R1 판정(백엔드만), 테스트 수, 3·4·8·9절이다. 프론트엔드 파일은 이번에도 건드리지 않았다.
+갱신: 2026-11-29 — 테스트를 다시 돌리고, 최종 보고서용 자료(`FINAL_MATERIALS.md`)와 시연 순서(`DEMO.md`)를 만들었다(12절). 코드는 바뀌지 않았다.
 
 ## 1. 한 줄 결론
 
@@ -80,7 +81,7 @@ docker compose -f docker-compose-light.yml start superset-light
 docker compose -f docker-compose-light.yml up -d --no-deps superset-light
 ```
 
-다시 켤 때는 줄을 되살리고 같은 명령을 실행한다. 이 절차는 밤에 실제로 한 번 해 봤다(끈 상태에서 API 404, 화면 확인 7개 항목 통과, 다시 켠 뒤 54개 항목 통과). 지금 파일에는 줄이 들어 있다.
+다시 켤 때는 줄을 되살리고 같은 명령을 실행한다. 이 절차는 11-24 밤과 11-29에 실제로 해 봤다(끈 상태에서 API 404, 화면 확인 7개 항목 통과. 11-29에는 백엔드가 다시 뜨는 데 35초 걸렸다). 지금 파일에는 줄이 들어 있다.
 
 ### 프론트 파일을 고칠 때
 
@@ -131,29 +132,29 @@ R1 사례만 볼 때는 마지막 줄의 `check.js`를 `r1check.js`로 바꾼다
 **돌리지 않은 것**
 
 - `npm run test`(프론트 전체)와 `npm run type`(전체 타입 검사): 지시서가 금지. SQL Lab 관련 파일만 지정해서 돌렸다.
-- 백엔드 전체 테스트: 관련 파일만 돌렸다.
-- `pre-commit run --all-files`: 호스트에 pre-commit이 없고 `.git/hooks`에도 훅이 설치돼 있지 않아서, 커밋할 때 훅이 돌지 않았다(`--no-verify`를 쓸 일도 없었다). 훅이 하는 검사 중 ruff·mypy·prettier·oxlint·기능 플래그 문서 동기화는 컨테이너에서 직접 했다. **PR을 올리기 전에는 `pre-commit run --all-files`를 한 번 돌려야 한다.**
+- 백엔드 통합 테스트 전체: SQL Lab API 파일만 돌렸다. 단위 테스트 전체는 11-29에 돌렸다(12절).
+- `pre-commit run --all-files`: 호스트에 pre-commit이 없고 `.git/hooks`에도 훅이 설치돼 있지 않아서, 커밋할 때 훅이 돌지 않았다(`--no-verify`를 쓸 일도 없었다). 훅이 하는 검사 중 ruff·mypy·prettier·oxlint·기능 플래그 문서 동기화는 컨테이너에서 직접 했다. 11-29에 컨테이너 안에서 `pre-commit run --all-files`를 돌렸다(12절).
 - pre-commit의 프론트 타입 훅(`scripts/check-type.js`)은 돌리지 못했다. 개발 서버의 전체 검사와 바뀐 파일 대상 검사로 대신했다.
 
 ## 5. 자동으로 확인하지 못한 것
 
 사람이 봐야 하는 부분이다.
 
-- **보기 좋은지.** 배너 색·간격, 아이콘이 의미에 맞는지(분석 버튼이 벌레 아이콘이다), 문구. 화면 캡처 14장은 `team9/sqllab-query-analysis/screenshots/`에 있고, 그중 내가 직접 열어 본 것은 02, 04, 05, 07, 10, 12, 13번이다(12·13번은 11-25에 추가한 R1 화면).
+- **보기 좋은지.** 배너 색·간격, 아이콘이 의미에 맞는지(분석 버튼이 벌레 아이콘이다), 문구. 화면 캡처 15장은 `team9/sqllab-query-analysis/screenshots/`에 있고, 그중 내가 직접 열어 본 것은 02, 04, 05, 07, 10, 12, 13, 14번이다(12·13번은 11-25에 추가한 R1 화면, 14번은 11-29에 찍은 서버 플래그 끔 화면).
 - **항목이 3개를 넘을 때의 배너.** 목록이 3줄을 넘으면 배너 안에서 스크롤된다. 긴 메시지가 두 줄로 접히면 세 번째 항목이 스크롤해야 보인다(05번 캡처). 스크롤 막대가 눈에 띄는지는 OS 설정에 따라 다르다.
 - **작은 화면.** 1440×900에서만 확인했다. 이 크기에서 편집기 높이는 배너가 없을 때 약 180px, 항목 1개짜리 배너가 뜨면 111px, 3개짜리면 약 70px이다. 더 작은 화면에서는 편집기와 결과 창 사이 경계를 끌어내려야 할 수 있다.
 - 다크 테마, Chrome 외 브라우저, macOS의 Cmd 단축키(리눅스 헤드리스 Chromium의 Ctrl 조합으로만 확인).
 - 탭을 여러 개 열었을 때 탭별로 결과와 "다시 묻지 않기"가 따로 유지되는지. 코드와 Jest로는 확인했지만 브라우저에서는 탭 하나로만 했다.
 - PostgreSQL 외의 DB에 실제로 연결한 상태. 방언별 판정은 단위 테스트(postgresql, mysql, sqlite, mssql, trino, snowflake, bigquery, clickhouse, databricks, hive, spark)로만 확인했다.
 - 비동기 실행(`allow_run_async`)을 켠 DB, Jinja 템플릿을 켠 환경(`ENABLE_TEMPLATE_PROCESSING`이 이 환경에서는 꺼져 있다).
-- 백엔드에서 플래그를 끈 화면은 밤에 한 번 확인했지만 그 캡처는 남아 있지 않다(`11-flag-off.png`는 프론트에서 플래그를 끈 경우다).
+- 백엔드에서 플래그를 끈 화면은 11-29에 다시 확인하고 `14-server-flag-off.png`로 남겼다(`11-flag-off.png`는 프론트에서 플래그를 끈 경우다).
 
 ## 6. 커밋 목록
 
-`git log --oneline 6.1.0..HEAD` (마지막 문서 커밋 포함 18개, 모두 로컬)
+`git log --oneline 6.1.0..HEAD` (11-29의 문서 커밋 전까지 18개. 11-29에 `origin`에 올렸다, 12절)
 
 ```
-(이 갱신)   docs(sqllab): document the Cartesian join judgement
+9b8ff13126 docs(sqllab): document the Cartesian join judgement
 9bc73d28eb fix(sqllab): tighten outer join and USING handling in the Cartesian join rule
 65fe78db93 fix(sqllab): handle outer joins and correlated links in the Cartesian join rule
 15b0dfda36 fix(sqllab): judge Cartesian joins by groups of linked sources
@@ -177,7 +178,7 @@ ea0f5fb6d8 chore(sqllab): add query analysis task docs
 
 ## 7. 수정·추가한 파일
 
-기능 코드와 테스트 32개(5,700줄가량 추가, 그중 테스트가 약 3,600줄). 파일별 설명은 `team9/features/sqllab-query-analysis.md` 7절에 있다.
+기능 코드와 테스트 32개(11-29 기준 7,540줄 추가, 그중 테스트 파일 13개가 4,798줄. 밤 작업 직후에는 5,700줄가량이었고 R1 재설계와 그 테스트로 늘었다). 파일별 줄 수와 설명은 `FINAL_MATERIALS.md` 3절에 있다.
 
 - 백엔드 신규: `superset/sql/analyze.py`, `superset/commands/sql_lab/analyze.py`
 - 백엔드 수정: `superset/sqllab/api.py`, `superset/sqllab/schemas.py`, `superset/config.py`, `docs/static/feature-flags.json`
@@ -255,7 +256,7 @@ API
 
 PR을 올리게 되면 할 일
 
-11. `pre-commit run --all-files`.
+11. `pre-commit run --all-files`는 11-29에 컨테이너에서 돌렸다(12절). 상위 저장소에 PR을 낼 때는 `master` 위로 옮긴 뒤 다시 돌려야 한다. 지금은 6.1.0 태그 위의 브랜치라 pylint 훅이 6.1.0 쪽 파일의 기존 경고로 실패한다.
 12. `team9/` 아래 Markdown에는 ASF 라이선스 헤더가 없다. 그대로 올리면 라이선스 검사(RAT)에 걸리므로 `.rat-excludes`에 넣거나 PR에서 뺀다.
 13. `UPDATING.md`와 `docs/`의 사용자 문서는 고치지 않았다(기본이 꺼진 실험 기능이고, 지시서 범위가 `team9/` 문서였다).
 
@@ -423,3 +424,24 @@ PR을 올리게 되면 할 일
 - PostgreSQL 외 DB에 실제로 연결한 확인은 하지 않았다. 다른 방언의 판정은 단위 테스트와 서브에이전트의 sqlglot 실행으로만 봤다.
 - 브라우저에서 본 R1 사례는 위 16개 항목뿐이다. 외부 조인, USING, UPDATE·DELETE의 판정은 API와 단위 테스트로만 확인했다.
 - 백엔드 전체 테스트, 프론트엔드 Jest, `pre-commit run --all-files`는 돌리지 않았다. 프론트엔드 파일은 바뀌지 않았다.
+
+## 12. 11-29 마무리: 테스트 재실행, 자료 정리
+
+코드는 바뀌지 않았다. 문서와 캡처만 추가했다.
+
+한 일
+
+- **테스트를 다시 돌렸다.** 결과 표는 `FINAL_MATERIALS.md` 4절에 있다.
+  - 백엔드: 규칙 716, 커맨드·스키마 22, 파서 회귀 489, SQL Lab API 통합 23 통과.
+  - 백엔드 단위 테스트 전체(`tests/unit_tests`)를 처음으로 돌렸다. 5,284 통과, 8 실패, 4 건너뜀. 실패 8개는 모두 `tag_latest_release_test.py`로, git 저장소가 필요한 릴리스 스크립트 테스트라 `.git`이 없는 컨테이너에서는 실패한다. 이 기능과 무관하다.
+  - 프론트엔드 Jest(SQL Lab 관련 17개 파일): 276 통과, 1 건너뜀. 11-24와 같다.
+- **최종 보고서용 자료를 한 문서로 모았다**: `FINAL_MATERIALS.md`. 화면 캡처 목록, 수정·추가한 파일과 줄 수, 테스트 결과, 중간보고서 설계와 달라진 점이 들어 있다.
+- **시연 순서를 만들었다**: `DEMO.md`. 정상 쿼리, `SELECT *`, 쉼표 조인, 설정 변경, 플래그 끔 순서다. 쿼리는 모두 examples DB의 실제 테이블을 쓰고, 기대 결과는 이날 실제 서버에서 확인했다.
+- **서버에서 플래그를 끄는 절차를 다시 해 봤다.** 백엔드가 다시 뜨는 데 35초 걸렸고, 끈 상태에서 분석 API는 404, 브라우저 확인(`flagcheck.js`) 7개 항목이 통과했다. 화면은 `screenshots/14-server-flag-off.png`로 남겼다. 다시 켠 뒤 기능이 동작하는 것도 확인했다.
+- **`pre-commit run --all-files`를 돌렸다.** 호스트에는 아무것도 설치하지 않고, 컨테이너 안에 있는 pre-commit으로 임시 복제본에서 돌렸다. 이 브랜치가 바꾼 파일에는 문제가 없다. 훅별 결과와 pylint 훅이 실패로 나오는 이유는 `FINAL_MATERIALS.md` 4절에 있다.
+
+돌리지 않은 것
+
+- 백엔드 통합 테스트 전체. SQL Lab API 파일만 돌렸다. 전체는 Celery 등 여러 서비스가 필요하고 이 환경의 메모리로는 무리다.
+- 프론트엔드 전체 테스트와 전체 타입 명령. 메모리 한계로 SQL Lab 관련 파일만 돌렸다.
+- pre-commit의 helm-docs 훅(Go 도구 필요)과 프론트 타입 훅(`check-type.js`). 타입은 개발 서버의 전체 검사로 대신했다.

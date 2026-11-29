@@ -1,5 +1,5 @@
 # 진행 상황
-마지막 갱신: 2026-11-25 (야간 작업 11-24 01:50 ~ 03:35, 11-24 아침·오후 후속 작업, 11-25 R1 판정 방식 재설계)
+마지막 갱신: 2026-11-29 (야간 작업 11-24 01:50 ~ 03:35, 11-24 아침·오후 후속 작업, 11-25 R1 판정 방식 재설계, 11-29 마무리)
 
 ## 체크리스트
 - [x] 0단계 환경 확인과 준비
@@ -14,6 +14,7 @@
 - [x] 후속(11-24 아침): 사용자 결정 두 가지 반영 — 서버 기본 규칙은 한계로 기록, R1 완화 (규칙 엔진 단위 테스트 362개 통과)
 - [x] 후속(11-24 오후): R1의 한 행 예외에 CTE 추가 (규칙 엔진 단위 테스트 424개 통과)
 - [x] 후속(11-25): R1 판정 방식 재설계 — 예외 대신 "한 행 증명 + 묶음 세기" 두 단계로 정리 (아래 "R1 판정 방식 재설계")
+- [x] 마무리(11-29): 테스트 재실행, 최종 보고서용 자료(`FINAL_MATERIALS.md`), 시연 순서(`DEMO.md`), pre-commit, GitHub에 브랜치 올리기 (아래 "11-29 마무리")
 
 ## 지금 하는 일 / 다음에 할 일
 - 모든 단계를 끝냈다. 결과와 아침에 확인할 순서는 `REPORT.md`에 있다.
@@ -192,6 +193,25 @@
 - 브라우저(Playwright): 기존 `check.js` 54개, 새 `r1check.js` 16개 모두 통과(캡처는 임시 폴더에 저장하고, 새 R1 화면 두 장만 `12-`, `13-`으로 저장소에 추가)
 - 응답 시간(실제 서버, 각 30회): 쉼표 조인 중앙값 8.9ms, CTE를 앞에 쓴 쿼리 9.3ms, 묶음 둘 8.7ms, 한 행 CTE 30개 26ms, 20문장 18.6ms. 조인이 있는 UNION 200개(19KB)는 중앙값 144ms, p95 379ms로 **p95가 목표 0.3초를 넘었다**. 같은 프로세스 안에서 재면 이 쿼리의 R1은 17ms이고, 분석 전체는 중앙값 108ms(R1을 끄면 84ms)다. 대부분은 파싱(약 85ms)과 개발 서버의 흔들림이다. 재설계 직후 같은 측정은 중앙값 124ms, p95 294ms였다.
 
+## 11-29 마무리 (사용자 요청: 3·5·6번 진행, 4번 올리기)
+
+요청받은 것: (3) 백엔드 테스트 전체와 SQL Lab 관련 Jest를 다시 돌려 통과 수 보고, (4) GitHub 개인 저장소(`leejin727/superset`)에 작업 브랜치 올리기, (5) 최종 보고서용 자료 정리, (6) 시연용 쿼리 묶음. 코드는 바꾸지 않았다.
+
+결정한 것
+
+- **"백엔드 테스트 전체"는 단위 테스트 전체(`tests/unit_tests`)까지 돌렸다.** 기능 관련 테스트(규칙·커맨드·파서·SQL Lab API 통합)는 물론 다시 돌렸다. 통합 테스트 전체는 돌리지 않았다. Celery 등 여러 서비스가 필요하고 Docker 메모리(7.7GB)로는 무리라고 판단했다.
+- **단위 테스트 전체의 실패 8개는 고치지 않았다.** 모두 `tests/unit_tests/scripts/tag_latest_release_test.py`다. git 저장소 안에서 릴리스 스크립트를 돌려 보는 테스트인데 컨테이너에는 `.git`이 없다. 이 기능이 건드린 파일이 아니다.
+- **Jest는 백엔드를 잠깐 내리고 일회성 컨테이너에서 돌렸다.** 메모리 여유를 두려는 것. 끝난 뒤 백엔드를 다시 올렸고 프론트 컨테이너는 죽지 않았다.
+- **pre-commit은 컨테이너 안의 임시 복제본에서 돌렸다.** CLAUDE.md가 push 전에 `pre-commit run --all-files`를 요구하는데 호스트에는 pre-commit이 없다. 백엔드 이미지에 pre-commit과 git이 있어서, 저장소를 읽기 전용으로 연결하고 컨테이너 안에서 복제한 뒤 거기서 돌렸다. 호스트에 설치한 것도, 작업 폴더에서 바뀐 것도 없다. Node가 필요한 프론트 훅은 프론트 컨테이너에서 바뀐 파일에 대해 따로 돌렸고, Go가 필요한 helm-docs 훅은 건너뛰었다.
+- **pylint 훅의 실패는 그대로 두었다.** 이 브랜치가 6.1.0 태그에서 갈라져서, 훅이 로컬 `master`와 비교하며 6.1.0 릴리스 쪽 파일 117개를 검사한다. 나온 메시지 80개는 모두 이 브랜치가 바꾸지 않은 파일 4개의 기존 경고다. 이 브랜치가 바꾼 Python 5개 파일만 돌리면 10.00/10이다. pylint를 우리 파일에 돌린 것은 이번이 처음이다.
+- **시연 5번(플래그 끔)을 실제로 다시 해 봤다.** 발표에서 가장 위험한 단계라서. 백엔드가 다시 뜨는 데 35초, 다시 켜는 데 34초 걸렸다. `docker/.env-local`은 원래대로 되돌렸다(백업과 비교해 동일).
+- **시연의 "조건을 넣으면 사라진다" 예로 `hierarchical_dataset` 자기 조인을 골랐다.** `bart_lines`와 `project_management`는 서로 맞는 열이 없어서 조건을 넣으면 0행이 된다. `hierarchical_dataset`은 `parent = id`로 붙이면 11행, 조건을 빼면 144행이라 차이가 잘 보인다.
+- **자료는 새 문서 둘로 만들었다**: `FINAL_MATERIALS.md`(보고서에 옮겨 쓸 표), `DEMO.md`(시연 순서). `REPORT.md`는 경과 기록이라 그대로 두고 12절만 보탰다.
+
+결과: `REPORT.md` 12절, `FINAL_MATERIALS.md` 4절.
+
+환경에 남은 것: 백엔드 컨테이너를 플래그 확인 때문에 두 번 다시 만들었다(`up -d --no-deps superset-light`). 지금 플래그는 켜져 있다. admin의 SQL Lab에 확인용 쿼리 기록이 더 쌓였다.
+
 ## 설계와 달라진 점
 규칙 엔진 (`superset/sql/analyze.py`). 컨테이너에서 sqlglot 28.10.0 AST를 직접 찍어 보고 정했다.
 
@@ -264,5 +284,9 @@ API
   2. `docker compose -f docker-compose-light.yml up -d --no-deps superset-node-light`
   3. 로그에 `No typescript errors found.`가 나올 때까지 대기(약 2~3분)
   4. `docker compose -f docker-compose-light.yml start superset-light`
+- **pre-commit (호스트에 설치하지 않고, 11-29에 동작 확인)**: 백엔드 이미지에 pre-commit과 git이 있다. 저장소를 읽기 전용으로 연결하고 컨테이너 안에서 복제한 뒤 돌린다. 아직 커밋하지 않은 파일까지 보려면 복제 뒤에 `cp -R /repo/team9/. team9/ && git add team9`처럼 덮어쓴다. 훅 환경을 받느라 5~8분 걸린다.
+  `docker compose -f docker-compose-light.yml run --rm --no-deps -v "$PWD":/repo:ro --entrypoint sh superset-light -c 'export PATH=/app/.venv/bin:$PATH HOME=/tmp/home && mkdir -p $HOME && git config --global --add safe.directory "*" && git clone -q /repo /tmp/work && cd /tmp/work && SKIP=prettier-frontend,oxlint-frontend,custom-rules-frontend,eslint-docs,type-checking-frontend,helm-docs pre-commit run --all-files'`
+- **프론트 훅(바뀐 파일만)**: `run --rm --no-deps superset-node-light` 안에서 `npx prettier --check <파일>`, `npx oxlint --config oxlint.json <파일>`, `node scripts/check-custom-rules.js <파일>`.
+- **단위 테스트 전체**: `docker compose -f docker-compose-light.yml exec -T superset-light sh -c 'cd /app && pytest tests/unit_tests -q -p no:cacheprovider'` (약 4분, 백엔드 컨테이너가 2.2GB까지 쓴다).
 - examples 역할 복구에 쓴 명령:
   `docker compose -f docker-compose-light.yml exec -T -e PGDATABASE=superset_light db-light bash /docker-entrypoint-initdb.d/examples-init.sh`
