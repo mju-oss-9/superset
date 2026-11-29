@@ -151,10 +151,11 @@ R1 사례만 볼 때는 마지막 줄의 `check.js`를 `r1check.js`로 바꾼다
 
 ## 6. 커밋 목록
 
-`git log --oneline 6.1.0..HEAD` (마지막 문서 커밋 포함 20개. 11-29에 `origin`에 올렸다, 12절)
+`git log --oneline 6.1.0..HEAD` (마지막 문서 커밋 포함 21개. 11-29에 `origin`에 올렸다, 12절)
 
 ```
-(이 갱신)   docs(sqllab): record the push to the personal repository
+(이 갱신)   docs(sqllab): record the frontend container recovery
+e04385f80f docs(sqllab): record the push to the personal repository
 efcbbfe245 docs(sqllab): add the demo script and final report materials
 9b8ff13126 docs(sqllab): document the Cartesian join judgement
 9bc73d28eb fix(sqllab): tighten outer join and USING handling in the Cartesian join rule
@@ -445,6 +446,7 @@ PR을 올리게 되면 할 일
   - 처음 시도는 403으로 거부됐다. 이 컴퓨터의 키체인에 저장된 GitHub 인증이 다른 계정(`ansim-drive`)의 것이었다.
   - GitHub CLI에는 `leejin727`이 활성 계정으로 로그인돼 있어서, 그 인증을 이번 push 명령에만 쓰게 해서 올렸다. git 설정과 키체인은 바꾸지 않았다. 다음에 올릴 때 쓸 명령은 `PROGRESS.md` 환경 메모에 있다.
   - 인증을 확인하다가 SSH 접속을 한 번 시험했는데, 그 명령이 원래 없던 `~/.ssh` 폴더를 만들었다(저장소 밖). 내용이 모두 그 명령이 만든 것임을 확인하고 지워서 원래대로 돌렸다.
+- **pre-commit을 돌리는 동안 프론트 컨테이너가 메모리 부족으로 죽었고, 복구했다.** 프론트 개발 서버가 떠 있는 채로 저장소 전체 mypy를 돌린 내 실수다. 3절의 순서로 다시 띄웠고, 그 뒤 브라우저 확인 `check.js` 54개와 `r1check.js` 16개가 통과했다. 지금은 세 컨테이너가 모두 떠 있다.
 
 돌리지 않은 것
 

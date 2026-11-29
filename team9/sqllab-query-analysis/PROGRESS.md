@@ -209,6 +209,7 @@
 - **자료는 새 문서 둘로 만들었다**: `FINAL_MATERIALS.md`(보고서에 옮겨 쓸 표), `DEMO.md`(시연 순서). `REPORT.md`는 경과 기록이라 그대로 두고 12절만 보탰다.
 - **push는 GitHub CLI의 활성 계정 인증을 그 명령에만 써서 했다.** 평소처럼 `git push`를 하니 403이었다. git이 쓰는 키체인(osxkeychain)에는 `ansim-drive` 계정의 인증이 저장돼 있고, 저장소 주인인 `leejin727`은 GitHub CLI에 활성 계정으로 로그인돼 있었다. 사용자가 올리라고 한 저장소의 주인 계정이므로 그 인증을 쓰되, 설정을 바꾸지 않도록 한 번의 명령에만 적용했다(환경 메모의 명령). 키체인의 인증을 지우거나 `gh auth setup-git`으로 설정을 바꾸는 일은 하지 않았다. PR도 만들지 않았다(요청에 없음).
 - **내 실수 하나: 저장소 밖에 폴더를 만들었다가 지웠다.** 인증 수단을 확인하려고 `ssh -T git@github.com`을 `StrictHostKeyChecking=accept-new`로 시험했는데, 이 명령이 원래 없던 `~/.ssh`(known_hosts 한 줄과 에이전트 소켓)를 만들었다. 만든 시각이 모두 그 명령과 같은 것을 확인하고 지워서 `~/.ssh`가 없는 원래 상태로 돌렸다. SSH 키는 이 컴퓨터에 없다.
+- **내 실수 둘: pre-commit을 돌리다가 프론트 컨테이너를 죽였다.** 저장소 전체에 mypy를 돌리는 일회성 컨테이너를 프론트 개발 서버가 떠 있는 채로 실행해서, 메모리가 넘쳐 `superset-node-light`가 OOM으로 죽었다(20:56). 마지막 상태 점검에서 발견했고, 환경 메모의 순서(백엔드 정지 → 프론트 기동 → 타입 검사 통과 → 백엔드 기동)로 복구했다. 복구 뒤 브라우저 확인 `check.js` 54개와 `r1check.js` 16개가 통과했다. 다음에는 pre-commit을 돌리기 전에 프론트 개발 서버를 내려야 한다(환경 메모에 적음). 서버 플래그 확인(`flagcheck.js`, 20:54)은 죽기 전에 끝난 것이라 결과는 유효하다.
 
 결과: `REPORT.md` 12절, `FINAL_MATERIALS.md` 4절. 브랜치는 `origin/feature/sqllab-query-analysis`에 있다.
 
@@ -286,7 +287,7 @@ API
   2. `docker compose -f docker-compose-light.yml up -d --no-deps superset-node-light`
   3. 로그에 `No typescript errors found.`가 나올 때까지 대기(약 2~3분)
   4. `docker compose -f docker-compose-light.yml start superset-light`
-- **pre-commit (호스트에 설치하지 않고, 11-29에 동작 확인)**: 백엔드 이미지에 pre-commit과 git이 있다. 저장소를 읽기 전용으로 연결하고 컨테이너 안에서 복제한 뒤 돌린다. 아직 커밋하지 않은 파일까지 보려면 복제 뒤에 `cp -R /repo/team9/. team9/ && git add team9`처럼 덮어쓴다. 훅 환경을 받느라 5~8분 걸린다.
+- **pre-commit (호스트에 설치하지 않고, 11-29에 동작 확인)**: 백엔드 이미지에 pre-commit과 git이 있다. 저장소를 읽기 전용으로 연결하고 컨테이너 안에서 복제한 뒤 돌린다. 아직 커밋하지 않은 파일까지 보려면 복제 뒤에 `cp -R /repo/team9/. team9/ && git add team9`처럼 덮어쓴다. 훅 환경을 받느라 5~8분 걸린다. **프론트 개발 서버(`superset-node-light`)를 먼저 내리고 돌린다.** 저장소 전체 mypy가 메모리를 많이 써서, 같이 떠 있으면 프론트 컨테이너가 OOM으로 죽는다(11-29에 실제로 죽었다).
   `docker compose -f docker-compose-light.yml run --rm --no-deps -v "$PWD":/repo:ro --entrypoint sh superset-light -c 'export PATH=/app/.venv/bin:$PATH HOME=/tmp/home && mkdir -p $HOME && git config --global --add safe.directory "*" && git clone -q /repo /tmp/work && cd /tmp/work && SKIP=prettier-frontend,oxlint-frontend,custom-rules-frontend,eslint-docs,type-checking-frontend,helm-docs pre-commit run --all-files'`
 - **GitHub에 올리기 (11-29에 동작 확인, 사용자가 올리라고 했을 때만)**: 키체인의 인증이 다른 계정 것이라 그냥 `git push`하면 403이 난다. GitHub CLI의 활성 계정(`gh auth status`로 `leejin727`인지 확인)을 그 명령에만 쓴다.
   `git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin feature/sqllab-query-analysis`

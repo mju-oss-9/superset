@@ -90,7 +90,7 @@
 | 백엔드 단위 테스트 전체 (`tests/unit_tests`) | 5,284 통과, 8 실패, 4 건너뜀. 실패 8개는 모두 `tests/unit_tests/scripts/tag_latest_release_test.py`다. 릴리스 태그용 셸 스크립트를 git 저장소 안에서 돌려 보는 테스트인데, 컨테이너에는 `.git`이 없어서 실패한다. 이 기능이 건드린 파일이 아니다 |
 | 프론트엔드 Jest (SQL Lab 관련 17개 파일) | 276 통과, 1 건너뜀(원래 건너뛰게 돼 있던 테스트). 새로 쓴 것 121 |
 | 프론트엔드 타입 검사 (개발 서버의 전체 검사) | `No typescript errors found.` |
-| 브라우저 자동 확인 (`check.js` / `r1check.js` / `flagcheck.js`) | 54 / 16 / 7 통과 (앞의 둘은 11-25, 마지막은 11-29). `flagcheck.js`는 서버에서 플래그를 끈 상태를 본다. 이때 분석 API는 404를 돌려준다 |
+| 브라우저 자동 확인 (`check.js` / `r1check.js` / `flagcheck.js`) | 54 / 16 / 7 통과 (모두 11-29에 다시 돌림). `flagcheck.js`는 서버에서 플래그를 끈 상태를 본다. 이때 분석 API는 404를 돌려준다 |
 | 린트 (`pre-commit run --all-files`) | 이 브랜치가 바꾼 파일에는 문제 없음. 훅별 결과는 아래 |
 
 새로 쓴 자동 테스트는 백엔드 745개(716 + 22 + 7), 프론트엔드 121개다.
