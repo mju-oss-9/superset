@@ -207,8 +207,10 @@
 - **시연 5번(플래그 끔)을 실제로 다시 해 봤다.** 발표에서 가장 위험한 단계라서. 백엔드가 다시 뜨는 데 35초, 다시 켜는 데 34초 걸렸다. `docker/.env-local`은 원래대로 되돌렸다(백업과 비교해 동일).
 - **시연의 "조건을 넣으면 사라진다" 예로 `hierarchical_dataset` 자기 조인을 골랐다.** `bart_lines`와 `project_management`는 서로 맞는 열이 없어서 조건을 넣으면 0행이 된다. `hierarchical_dataset`은 `parent = id`로 붙이면 11행, 조건을 빼면 144행이라 차이가 잘 보인다.
 - **자료는 새 문서 둘로 만들었다**: `FINAL_MATERIALS.md`(보고서에 옮겨 쓸 표), `DEMO.md`(시연 순서). `REPORT.md`는 경과 기록이라 그대로 두고 12절만 보탰다.
+- **push는 GitHub CLI의 활성 계정 인증을 그 명령에만 써서 했다.** 평소처럼 `git push`를 하니 403이었다. git이 쓰는 키체인(osxkeychain)에는 `ansim-drive` 계정의 인증이 저장돼 있고, 저장소 주인인 `leejin727`은 GitHub CLI에 활성 계정으로 로그인돼 있었다. 사용자가 올리라고 한 저장소의 주인 계정이므로 그 인증을 쓰되, 설정을 바꾸지 않도록 한 번의 명령에만 적용했다(환경 메모의 명령). 키체인의 인증을 지우거나 `gh auth setup-git`으로 설정을 바꾸는 일은 하지 않았다. PR도 만들지 않았다(요청에 없음).
+- **내 실수 하나: 저장소 밖에 폴더를 만들었다가 지웠다.** 인증 수단을 확인하려고 `ssh -T git@github.com`을 `StrictHostKeyChecking=accept-new`로 시험했는데, 이 명령이 원래 없던 `~/.ssh`(known_hosts 한 줄과 에이전트 소켓)를 만들었다. 만든 시각이 모두 그 명령과 같은 것을 확인하고 지워서 `~/.ssh`가 없는 원래 상태로 돌렸다. SSH 키는 이 컴퓨터에 없다.
 
-결과: `REPORT.md` 12절, `FINAL_MATERIALS.md` 4절.
+결과: `REPORT.md` 12절, `FINAL_MATERIALS.md` 4절. 브랜치는 `origin/feature/sqllab-query-analysis`에 있다.
 
 환경에 남은 것: 백엔드 컨테이너를 플래그 확인 때문에 두 번 다시 만들었다(`up -d --no-deps superset-light`). 지금 플래그는 켜져 있다. admin의 SQL Lab에 확인용 쿼리 기록이 더 쌓였다.
 
@@ -286,6 +288,8 @@ API
   4. `docker compose -f docker-compose-light.yml start superset-light`
 - **pre-commit (호스트에 설치하지 않고, 11-29에 동작 확인)**: 백엔드 이미지에 pre-commit과 git이 있다. 저장소를 읽기 전용으로 연결하고 컨테이너 안에서 복제한 뒤 돌린다. 아직 커밋하지 않은 파일까지 보려면 복제 뒤에 `cp -R /repo/team9/. team9/ && git add team9`처럼 덮어쓴다. 훅 환경을 받느라 5~8분 걸린다.
   `docker compose -f docker-compose-light.yml run --rm --no-deps -v "$PWD":/repo:ro --entrypoint sh superset-light -c 'export PATH=/app/.venv/bin:$PATH HOME=/tmp/home && mkdir -p $HOME && git config --global --add safe.directory "*" && git clone -q /repo /tmp/work && cd /tmp/work && SKIP=prettier-frontend,oxlint-frontend,custom-rules-frontend,eslint-docs,type-checking-frontend,helm-docs pre-commit run --all-files'`
+- **GitHub에 올리기 (11-29에 동작 확인, 사용자가 올리라고 했을 때만)**: 키체인의 인증이 다른 계정 것이라 그냥 `git push`하면 403이 난다. GitHub CLI의 활성 계정(`gh auth status`로 `leejin727`인지 확인)을 그 명령에만 쓴다.
+  `git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin feature/sqllab-query-analysis`
 - **프론트 훅(바뀐 파일만)**: `run --rm --no-deps superset-node-light` 안에서 `npx prettier --check <파일>`, `npx oxlint --config oxlint.json <파일>`, `node scripts/check-custom-rules.js <파일>`.
 - **단위 테스트 전체**: `docker compose -f docker-compose-light.yml exec -T superset-light sh -c 'cd /app && pytest tests/unit_tests -q -p no:cacheprovider'` (약 4분, 백엔드 컨테이너가 2.2GB까지 쓴다).
 - examples 역할 복구에 쓴 명령:

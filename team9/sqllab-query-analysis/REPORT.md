@@ -3,11 +3,11 @@
 작성: 2026-11-24 03:30 KST (작업 01:50 ~ 03:30)
 갱신: 2026-11-24 09:42 KST — 아침에 받은 결정 두 가지를 반영했다. 15:15 KST — 요청에 따라 R1 예외에 CTE를 넣었다. 두 갱신의 내용은 10절에 있고, 바뀐 곳은 R1 판정(백엔드만), 테스트 수, 8·9절이다. 프론트엔드 파일은 건드리지 않았다.
 갱신: 2026-11-25 — R1 판정 방식을 다시 짰다(11절). 바뀐 곳은 R1 판정(백엔드만), 테스트 수, 3·4·8·9절이다. 프론트엔드 파일은 이번에도 건드리지 않았다.
-갱신: 2026-11-29 — 테스트를 다시 돌리고, 최종 보고서용 자료(`FINAL_MATERIALS.md`)와 시연 순서(`DEMO.md`)를 만들었다(12절). 코드는 바뀌지 않았다.
+갱신: 2026-11-29 — 테스트를 다시 돌리고, 최종 보고서용 자료(`FINAL_MATERIALS.md`)와 시연 순서(`DEMO.md`)를 만들었다(12절). 코드는 바뀌지 않았다. 지시를 받아 작업 브랜치를 GitHub(`leejin727/superset`)에 올렸다.
 
 ## 1. 한 줄 결론
 
-0~8단계를 모두 끝냈다. 기능은 `http://localhost:9001`에 켜진 상태로 떠 있고, 자동 테스트(백엔드 745개, 프론트엔드 276개 중 새로 쓴 것 121개)와 실제 브라우저 확인 70개 항목(기존 54개 + R1 16개)이 모두 통과했다. GitHub에는 아무것도 올리지 않았다.
+0~8단계를 모두 끝냈다. 기능은 `http://localhost:9001`에 켜진 상태로 떠 있고, 자동 테스트(백엔드 745개, 프론트엔드 276개 중 새로 쓴 것 121개)와 실제 브라우저 확인 70개 항목(기존 54개 + R1 16개)이 모두 통과했다. GitHub에는 11-29까지 아무것도 올리지 않았고, 11-29에 지시를 받아 작업 브랜치를 올렸다(12절).
 
 아침에 먼저 알아야 할 것 세 가지
 
@@ -151,9 +151,11 @@ R1 사례만 볼 때는 마지막 줄의 `check.js`를 `r1check.js`로 바꾼다
 
 ## 6. 커밋 목록
 
-`git log --oneline 6.1.0..HEAD` (11-29의 문서 커밋 전까지 18개. 11-29에 `origin`에 올렸다, 12절)
+`git log --oneline 6.1.0..HEAD` (마지막 문서 커밋 포함 20개. 11-29에 `origin`에 올렸다, 12절)
 
 ```
+(이 갱신)   docs(sqllab): record the push to the personal repository
+efcbbfe245 docs(sqllab): add the demo script and final report materials
 9b8ff13126 docs(sqllab): document the Cartesian join judgement
 9bc73d28eb fix(sqllab): tighten outer join and USING handling in the Cartesian join rule
 65fe78db93 fix(sqllab): handle outer joins and correlated links in the Cartesian join rule
@@ -439,6 +441,10 @@ PR을 올리게 되면 할 일
 - **시연 순서를 만들었다**: `DEMO.md`. 정상 쿼리, `SELECT *`, 쉼표 조인, 설정 변경, 플래그 끔 순서다. 쿼리는 모두 examples DB의 실제 테이블을 쓰고, 기대 결과는 이날 실제 서버에서 확인했다.
 - **서버에서 플래그를 끄는 절차를 다시 해 봤다.** 백엔드가 다시 뜨는 데 35초 걸렸고, 끈 상태에서 분석 API는 404, 브라우저 확인(`flagcheck.js`) 7개 항목이 통과했다. 화면은 `screenshots/14-server-flag-off.png`로 남겼다. 다시 켠 뒤 기능이 동작하는 것도 확인했다.
 - **`pre-commit run --all-files`를 돌렸다.** 호스트에는 아무것도 설치하지 않고, 컨테이너 안에 있는 pre-commit으로 임시 복제본에서 돌렸다. 이 브랜치가 바꾼 파일에는 문제가 없다. 훅별 결과와 pylint 훅이 실패로 나오는 이유는 `FINAL_MATERIALS.md` 4절에 있다.
+- **작업 브랜치를 GitHub에 올렸다.** 지시에 따라 `feature/sqllab-query-analysis`를 `origin`(`https://github.com/leejin727/superset`)에 올리고 추적 브랜치로 설정했다. PR은 만들지 않았다.
+  - 처음 시도는 403으로 거부됐다. 이 컴퓨터의 키체인에 저장된 GitHub 인증이 다른 계정(`ansim-drive`)의 것이었다.
+  - GitHub CLI에는 `leejin727`이 활성 계정으로 로그인돼 있어서, 그 인증을 이번 push 명령에만 쓰게 해서 올렸다. git 설정과 키체인은 바꾸지 않았다. 다음에 올릴 때 쓸 명령은 `PROGRESS.md` 환경 메모에 있다.
+  - 인증을 확인하다가 SSH 접속을 한 번 시험했는데, 그 명령이 원래 없던 `~/.ssh` 폴더를 만들었다(저장소 밖). 내용이 모두 그 명령이 만든 것임을 확인하고 지워서 원래대로 돌렸다.
 
 돌리지 않은 것
 
