@@ -1935,3 +1935,312 @@ describe('async actions', () => {
     });
   });
 });
+
+const analyzeEndpoint = 'glob:*/api/v1/sqllab/analyze/';
+const analysisResult = {
+  level: 'danger',
+  statement_count: 1,
+  findings: [
+    {
+      rule_id: 'R1',
+      level: 'danger',
+      statement_index: 0,
+      message: '"b" is joined without a join condition.',
+      detail: { tables: ['a', 'b'] },
+    },
+  ],
+  explain: null,
+};
+const analysisRules = {
+  R1: { enabled: false, level: 'danger' },
+  R2: { enabled: true, level: 'warning' },
+};
+const analysisState = {
+  ...initialState,
+  sqlLab: {
+    ...initialState.sqlLab,
+    queryAnalysisSettings: {
+      enabled: true,
+      autoRun: true,
+      blockLevel: 'danger',
+      rules: analysisRules,
+    },
+  },
+};
+const analyzedQueryEditor = defaultQueryEditor as unknown as QueryEditor;
+
+const getAnalyzePayload = () => {
+  const [call] = fetchMock.callHistory.calls(analyzeEndpoint);
+  return JSON.parse(call.options.body as string);
+};
+
+test('analyzeQuery posts the editor query with the rule settings', async () => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(
+    analyzeEndpoint,
+    { result: analysisResult },
+    { name: analyzeEndpoint },
+  );
+  const store = mockStore(analysisState);
+
+  const result = await store.dispatch(
+    actions.analyzeQuery(analyzedQueryEditor),
+  );
+
+  expect(result).toEqual(analysisResult);
+  expect(getAnalyzePayload()).toEqual({
+    database_id: defaultQueryEditor.dbId,
+    catalog: defaultQueryEditor.catalog,
+    schema: defaultQueryEditor.schema,
+    sql: defaultQueryEditor.sql,
+    template_params: {},
+    rules: analysisRules,
+  });
+  expect(store.getActions()).toEqual([
+    { type: actions.QUERY_ANALYSIS_STARTED, query: analyzedQueryEditor },
+    {
+      type: actions.QUERY_ANALYSIS_RETURNED,
+      query: analyzedQueryEditor,
+      json: { result: analysisResult },
+    },
+  ]);
+});
+
+test('analyzeQuery sends the selected text from the unsaved editor state', async () => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(
+    analyzeEndpoint,
+    { result: analysisResult },
+    { name: analyzeEndpoint },
+  );
+  const store = mockStore({
+    ...analysisState,
+    sqlLab: {
+      ...analysisState.sqlLab,
+      unsavedQueryEditor: {
+        id: defaultQueryEditor.id,
+        sql: 'SELECT 1; SELECT * FROM a, b',
+        selectedText: 'SELECT * FROM a, b',
+        templateParams: '{"limit": 10}',
+      },
+    },
+  });
+
+  await store.dispatch(actions.analyzeQuery(analyzedQueryEditor));
+
+  expect(getAnalyzePayload()).toMatchObject({
+    sql: 'SELECT * FROM a, b',
+    template_params: { limit: 10 },
+  });
+});
+
+test('analyzeQuery analyzes the given SQL instead of the editor content', async () => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(
+    analyzeEndpoint,
+    { result: analysisResult },
+    { name: analyzeEndpoint },
+  );
+  const store = mockStore(analysisState);
+
+  await store.dispatch(
+    actions.analyzeQuery(analyzedQueryEditor, 'DELETE FROM t'),
+  );
+
+  expect(getAnalyzePayload().sql).toBe('DELETE FROM t');
+});
+
+test('analyzeQuery falls back to the default rules and ignores invalid template params', async () => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(
+    analyzeEndpoint,
+    { result: analysisResult },
+    { name: analyzeEndpoint },
+  );
+  const store = mockStore({
+    ...initialState,
+    sqlLab: {
+      ...initialState.sqlLab,
+      unsavedQueryEditor: {
+        id: defaultQueryEditor.id,
+        templateParams: '{not json',
+      },
+    },
+  });
+
+  const result = await store.dispatch(
+    actions.analyzeQuery(analyzedQueryEditor),
+  );
+
+  expect(result).toEqual(analysisResult);
+  const payload = getAnalyzePayload();
+  expect(payload.template_params).toEqual({});
+  expect(Object.keys(payload.rules)).toEqual(['R1', 'R2', 'R3', 'R4', 'R5']);
+  expect(payload.rules.R4).toEqual({ enabled: false, level: 'info' });
+});
+
+test('analyzeQuery does not retry and gives up after a short timeout', async () => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(analyzeEndpoint, 503, { name: analyzeEndpoint });
+  const postSpy = jest.spyOn(SupersetClient, 'post');
+  const store = mockStore(analysisState);
+
+  const result = await store.dispatch(
+    actions.analyzeQuery(analyzedQueryEditor),
+  );
+
+  expect(result).toBeUndefined();
+  // a 503 is retried three times by default, which would hold back the query
+  expect(fetchMock.callHistory.calls(analyzeEndpoint)).toHaveLength(1);
+  expect(postSpy).toHaveBeenCalledWith(
+    expect.objectContaining({
+      endpoint: '/api/v1/sqllab/analyze/',
+      fetchRetryOptions: { retries: 0 },
+      timeout: actions.QUERY_ANALYSIS_TIMEOUT_MS,
+    }),
+  );
+  expect(actions.QUERY_ANALYSIS_TIMEOUT_MS).toBeLessThanOrEqual(5000);
+  postSpy.mockRestore();
+});
+
+test('analyzeQuery resolves to undefined instead of rejecting when the request fails', async () => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(analyzeEndpoint, 500, { name: analyzeEndpoint });
+  const store = mockStore(analysisState);
+
+  const result = await store.dispatch(
+    actions.analyzeQuery(analyzedQueryEditor),
+  );
+
+  expect(result).toBeUndefined();
+  const dispatched = store.getActions();
+  expect(dispatched.map(action => action.type)).toEqual([
+    actions.QUERY_ANALYSIS_STARTED,
+    actions.QUERY_ANALYSIS_FAILED,
+  ]);
+  expect(dispatched[1].query).toEqual(analyzedQueryEditor);
+  expect(typeof dispatched[1].error).toBe('string');
+  expect(dispatched[1].error).not.toHaveLength(0);
+});
+
+test.each([
+  ['an empty body', {}],
+  ['a result without findings', { result: { level: 'danger' } }],
+  ['findings that are not a list', { result: { level: 'info', findings: 3 } }],
+])('analyzeQuery treats %s as a failed analysis', async (_, response) => {
+  fetchMock.removeRoute(analyzeEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(analyzeEndpoint, response, { name: analyzeEndpoint });
+  const store = mockStore(analysisState);
+
+  const result = await store.dispatch(
+    actions.analyzeQuery(analyzedQueryEditor),
+  );
+
+  expect(result).toBeUndefined();
+  expect(store.getActions().map(action => action.type)).toEqual([
+    actions.QUERY_ANALYSIS_STARTED,
+    actions.QUERY_ANALYSIS_FAILED,
+  ]);
+  expect(store.getActions()[1].error).toBe(
+    'Unexpected response from the query analysis',
+  );
+});
+
+test('setQueryAnalysisSettings stores the settings in the browser', () => {
+  const settings = {
+    enabled: true,
+    autoRun: false,
+    blockLevel: 'none' as const,
+    rules: { R1: { enabled: false, level: 'danger' as const } },
+  };
+
+  const action = actions.setQueryAnalysisSettings(settings);
+
+  expect(action).toEqual({
+    type: actions.SET_QUERY_ANALYSIS_SETTINGS,
+    queryAnalysisSettings: settings,
+  });
+  expect(
+    JSON.parse(localStorage.getItem('sqlLab.queryAnalysisSettings') as string),
+  ).toEqual(settings);
+  localStorage.removeItem('sqlLab.queryAnalysisSettings');
+});
+
+test('runQueryFromSqlEditor runs the given SQL instead of the editor content', async () => {
+  const runQueryEndpoint = 'glob:*/api/v1/sqllab/execute/';
+  fetchMock.removeRoute(runQueryEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(
+    runQueryEndpoint,
+    { data: [], query: { sqlEditorId: defaultQueryEditor.id } },
+    { name: runQueryEndpoint },
+  );
+  const store = mockStore({
+    ...initialState,
+    sqlLab: {
+      ...initialState.sqlLab,
+      unsavedQueryEditor: {
+        id: defaultQueryEditor.id,
+        sql: 'SELECT 1; SELECT 2',
+        selectedText: 'SELECT 2',
+      },
+    },
+  });
+
+  store.dispatch(
+    actions.runQueryFromSqlEditor(
+      null,
+      analyzedQueryEditor,
+      1000,
+      undefined,
+      false,
+      undefined,
+      'SELECT 1',
+    ),
+  );
+  await waitFor(() =>
+    expect(fetchMock.callHistory.calls(runQueryEndpoint)).toHaveLength(1),
+  );
+
+  const [call] = fetchMock.callHistory.calls(runQueryEndpoint);
+  expect(JSON.parse(call.options.body as string).sql).toBe('SELECT 1');
+});
+
+test('runQueryFromSqlEditor runs the selected text when no SQL is given', async () => {
+  const runQueryEndpoint = 'glob:*/api/v1/sqllab/execute/';
+  fetchMock.removeRoute(runQueryEndpoint);
+  fetchMock.clearHistory();
+  fetchMock.post(
+    runQueryEndpoint,
+    { data: [], query: { sqlEditorId: defaultQueryEditor.id } },
+    { name: runQueryEndpoint },
+  );
+  const store = mockStore({
+    ...initialState,
+    sqlLab: {
+      ...initialState.sqlLab,
+      unsavedQueryEditor: {
+        id: defaultQueryEditor.id,
+        sql: 'SELECT 1; SELECT 2',
+        selectedText: 'SELECT 2',
+      },
+    },
+  });
+
+  store.dispatch(
+    actions.runQueryFromSqlEditor(null, analyzedQueryEditor, 1000),
+  );
+  await waitFor(() =>
+    expect(fetchMock.callHistory.calls(runQueryEndpoint)).toHaveLength(1),
+  );
+
+  const [call] = fetchMock.callHistory.calls(runQueryEndpoint);
+  expect(JSON.parse(call.options.body as string).sql).toBe('SELECT 2');
+});

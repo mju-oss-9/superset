@@ -30,7 +30,7 @@ import {
 
 import type { editors } from '@apache-superset/core';
 import useEffectEvent from 'src/hooks/useEffectEvent';
-import { shallowEqual, useDispatch, useSelector } from 'react-redux';
+import { shallowEqual, useDispatch, useSelector, useStore } from 'react-redux';
 import AutoSizer from 'react-virtualized-auto-sizer';
 import { t } from '@apache-superset/core/translation';
 import {
@@ -43,6 +43,8 @@ import {
 import { Alert } from '@apache-superset/core/components';
 import { css, styled, useTheme } from '@apache-superset/core/theme';
 import type {
+  QueryAnalysisResult,
+  QueryAnalysisSettings,
   QueryEditor,
   SqlLabRootState,
   CursorPosition,
@@ -54,6 +56,7 @@ import {
   Button,
   Divider,
   EmptyState,
+  Icons,
   Input,
   Modal,
 } from '@superset-ui/core/components';
@@ -64,6 +67,8 @@ import { Menu, MenuItemType } from '@superset-ui/core/components/Menu';
 import { detectOS } from 'src/utils/common';
 import {
   addNewQueryEditor,
+  addSuccessToast,
+  analyzeQuery,
   CtasEnum,
   estimateQueryCost,
   persistEditorHeight,
@@ -81,6 +86,7 @@ import {
   updateSavedQuery,
   formatQuery,
   fetchQueryEditor,
+  getUpToDateQuery,
   switchQueryEditor,
 } from 'src/SqlLab/actions/sqlLab';
 import {
@@ -106,11 +112,19 @@ import {
   Logger,
 } from 'src/logger/LogUtils';
 import { CopyToClipboard } from 'src/components';
+import {
+  DEFAULT_QUERY_ANALYSIS_SETTINGS,
+  isLevelAtLeast,
+} from 'src/SqlLab/utils/queryAnalysisSettings';
 import TemplateParamsEditor from '../TemplateParamsEditor';
 import SouthPane from '../SouthPane';
 import SaveQuery, { QueryPayload } from '../SaveQuery';
 import ScheduleQueryButton from '../ScheduleQueryButton';
 import EstimateQueryCostButton from '../EstimateQueryCostButton';
+import AnalyzeQueryButton from '../AnalyzeQueryButton';
+import QueryAnalysisPanel from '../QueryAnalysisPanel';
+import QueryAnalysisConfirmModal from '../QueryAnalysisConfirmModal';
+import QueryAnalysisSettingsModal from '../QueryAnalysisSettingsModal';
 import ShareSqlLabQuery from '../ShareSqlLabQuery';
 import EditorWrapper from '../EditorWrapper';
 import RunQueryActionButton from '../RunQueryActionButton';
@@ -238,6 +252,7 @@ const SqlEditor: FC<Props> = ({
 }) => {
   const theme = useTheme();
   const dispatch = useDispatch();
+  const store = useStore<SqlLabRootState>();
 
   const { database, latestQuery, currentQueryEditorId, hasSqlStatement } =
     useSelector<
@@ -268,6 +283,17 @@ const SqlEditor: FC<Props> = ({
       };
     }, shallowEqual);
 
+  const queryAnalysisSettings = useSelector<
+    SqlLabRootState,
+    QueryAnalysisSettings
+  >(
+    ({ sqlLab }) =>
+      sqlLab.queryAnalysisSettings ?? DEFAULT_QUERY_ANALYSIS_SETTINGS,
+  );
+  const isQueryAnalysisEnabled =
+    isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) &&
+    queryAnalysisSettings.enabled;
+
   const logAction = useLogAction({ queryEditorId: queryEditor.id });
   const isActive = currentQueryEditorId === queryEditor.id;
   const [autorun, setAutorun] = useState(queryEditor.autorun);
@@ -283,6 +309,17 @@ const SqlEditor: FC<Props> = ({
   );
   const [showCreateAsModal, setShowCreateAsModal] = useState(false);
   const [createAs, setCreateAs] = useState('');
+  // a query that waits for the user to confirm its risky findings
+  const [pendingRun, setPendingRun] = useState<{
+    sql: string;
+    result: QueryAnalysisResult;
+  } | null>(null);
+  const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+  // "Don't ask again in this tab": lasts until the page is reloaded
+  const skipAnalysisConfirm = useRef(false);
+  // set while Run waits for the analysis of the query
+  const isAnalysisPending = useRef(false);
+  const [showAnalysisSettings, setShowAnalysisSettings] = useState(false);
   const currentSQL = useRef<string>(queryEditor.sql);
   const showEmptyState = useMemo(
     () => !database || isEmpty(database),
@@ -292,7 +329,7 @@ const SqlEditor: FC<Props> = ({
   const SqlFormExtension = extensionsRegistry.get('sqleditor.extension.form');
 
   const startQuery = useCallback(
-    (ctasArg = false, ctas_method = CtasEnum.Table) => {
+    (ctasArg = false, ctas_method = CtasEnum.Table, sql?: string) => {
       if (!database) {
         return;
       }
@@ -306,6 +343,7 @@ const SqlEditor: FC<Props> = ({
           ctasArg ? ctas : '',
           ctasArg,
           ctas_method,
+          sql,
         ),
       );
       dispatch(setActiveSouthPaneTab('Results'));
@@ -330,10 +368,85 @@ const SqlEditor: FC<Props> = ({
     return false;
   }, [dispatch, latestQuery]);
 
-  const runQuery = () => {
-    if (database) {
-      startQuery();
+  /**
+   * Runs the query, analyzing it first when the query analysis is on. Findings
+   * at the confirmation level open a modal instead of running the query. A
+   * failed analysis never blocks the query.
+   */
+  const runQueryWithAnalysis = useCallback(async () => {
+    if (!database) {
+      return;
     }
+    if (
+      !isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) ||
+      !queryAnalysisSettings.enabled ||
+      !queryAnalysisSettings.autoRun
+    ) {
+      startQuery();
+      return;
+    }
+
+    // The run button only turns into a stop button once the query starts, so
+    // a second Run during the analysis would start the query twice.
+    if (isAnalysisPending.current) {
+      return;
+    }
+    isAnalysisPending.current = true;
+
+    // Capture what would run at this moment. The "run current statement"
+    // hotkey clears its selection right after calling this function, so
+    // reading the editor state after the analysis would run the wrong SQL.
+    const { selectedText, sql } = getUpToDateQuery(
+      store.getState(),
+      queryEditor,
+    );
+    const sqlToRun = selectedText || sql;
+
+    let result: QueryAnalysisResult | undefined;
+    try {
+      result = (await dispatch(
+        analyzeQuery(queryEditor, sqlToRun),
+      )) as unknown as QueryAnalysisResult | undefined;
+    } catch {
+      // analyzeQuery reports its own failures, but whatever goes wrong here
+      // must not stand between the user and the query
+    } finally {
+      isAnalysisPending.current = false;
+    }
+
+    if (
+      result &&
+      !skipAnalysisConfirm.current &&
+      isLevelAtLeast(result.level, queryAnalysisSettings.blockLevel)
+    ) {
+      setPendingRun({ sql: sqlToRun, result });
+      setIsConfirmOpen(true);
+      return;
+    }
+    startQuery(false, CtasEnum.Table, sqlToRun);
+  }, [
+    database,
+    dispatch,
+    queryAnalysisSettings,
+    queryEditor,
+    startQuery,
+    store,
+  ]);
+
+  const confirmPendingRun = (dontAskAgain: boolean) => {
+    if (!pendingRun) {
+      return;
+    }
+    if (dontAskAgain) {
+      skipAnalysisConfirm.current = true;
+    }
+    // the findings stay in place while the modal fades out
+    setIsConfirmOpen(false);
+    startQuery(false, CtasEnum.Table, pendingRun.sql);
+  };
+
+  const runQuery = () => {
+    runQueryWithAnalysis();
   };
 
   useEffect(() => {
@@ -355,7 +468,7 @@ const SqlEditor: FC<Props> = ({
         func: () => {
           if (queryEditor.sql.trim() !== '') {
             logAction(LOG_ACTIONS_SQLLAB_RUN_QUERY, { shortcut: true });
-            startQuery();
+            runQueryWithAnalysis();
           }
         },
       },
@@ -366,7 +479,7 @@ const SqlEditor: FC<Props> = ({
         func: () => {
           if (queryEditor.sql.trim() !== '') {
             logAction(LOG_ACTIONS_SQLLAB_RUN_QUERY, { shortcut: true });
-            startQuery();
+            runQueryWithAnalysis();
           }
         },
       },
@@ -427,7 +540,13 @@ const SqlEditor: FC<Props> = ({
         },
       },
     ];
-  }, [dispatch, queryEditor.sql, startQuery, stopQuery, formatCurrentQuery]);
+  }, [
+    dispatch,
+    queryEditor.sql,
+    runQueryWithAnalysis,
+    stopQuery,
+    formatCurrentQuery,
+  ]);
 
   const hotkeys = useMemo(() => {
     // Get all hotkeys including editor hotkeys
@@ -551,7 +670,7 @@ const SqlEditor: FC<Props> = ({
             start: start ?? { line: 0, column: 0 },
             end,
           });
-          startQuery();
+          runQueryWithAnalysis();
 
           // Clear selection and restore cursor position
           editor.setSelection({
@@ -581,7 +700,7 @@ const SqlEditor: FC<Props> = ({
     }
 
     return base;
-  }, [getHotkeyConfig, startQuery]);
+  }, [getHotkeyConfig, runQueryWithAnalysis]);
 
   const onBeforeUnload = useEffectEvent(event => {
     if (
@@ -674,6 +793,18 @@ const SqlEditor: FC<Props> = ({
     logAction(LOG_ACTIONS_SQLLAB_ESTIMATE_QUERY_COST, { shortcut: false });
     if (database) {
       dispatch(estimateQueryCost(queryEditor));
+    }
+  };
+
+  const analyzeCurrentQuery = async () => {
+    if (!database) {
+      return;
+    }
+    const result = (await dispatch(analyzeQuery(queryEditor))) as unknown as
+      | QueryAnalysisResult
+      | undefined;
+    if (result && result.findings.length === 0) {
+      dispatch(addSuccessToast(t('No issues were found in the query.')));
     }
   };
 
@@ -841,6 +972,23 @@ const SqlEditor: FC<Props> = ({
           defaultQueryLimit={defaultQueryLimit}
         />
         <Divider type="vertical" />
+        {isQueryAnalysisEnabled && (
+          <AnalyzeQueryButton
+            queryEditorId={queryEditor.id}
+            onAnalyze={analyzeCurrentQuery}
+            tooltip={t('Analyze the query for risky patterns')}
+          />
+        )}
+        {isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) && (
+          <Button
+            color="primary"
+            variant="text"
+            onClick={() => setShowAnalysisSettings(true)}
+            tooltip={t('Query analysis settings')}
+            icon={<Icons.SettingOutlined iconSize="m" />}
+            aria-label={t('Query analysis settings')}
+          />
+        )}
         {isFeatureEnabled(FeatureFlag.EstimateQueryCost) &&
           database?.allows_cost_estimate && (
             <EstimateQueryCostButton
@@ -991,6 +1139,9 @@ const SqlEditor: FC<Props> = ({
               }
             </AutoSizer>
           </div>
+          {isQueryAnalysisEnabled && (
+            <QueryAnalysisPanel queryEditorId={queryEditor.id} />
+          )}
           {SqlFormExtension && (
             <SqlFormExtension
               queryEditorId={queryEditor.id}
@@ -1080,6 +1231,25 @@ const SqlEditor: FC<Props> = ({
         <span>{t('Name')}</span>
         <Input placeholder={createModalPlaceHolder} onChange={ctasChanged} />
       </Modal>
+      {isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) && (
+        <QueryAnalysisSettingsModal
+          show={showAnalysisSettings}
+          onHide={() => setShowAnalysisSettings(false)}
+        />
+      )}
+      {isFeatureEnabled(FeatureFlag.SqllabQueryAnalysis) && (
+        <QueryAnalysisConfirmModal
+          show={isConfirmOpen}
+          findings={
+            pendingRun?.result.findings.filter(finding =>
+              isLevelAtLeast(finding.level, queryAnalysisSettings.blockLevel),
+            ) ?? []
+          }
+          showStatement={(pendingRun?.result.statement_count ?? 0) > 1}
+          onConfirm={confirmPendingRun}
+          onCancel={() => setIsConfirmOpen(false)}
+        />
+      )}
     </StyledSqlEditor>
   );
 };

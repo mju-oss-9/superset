@@ -578,6 +578,11 @@ DEFAULT_FEATURE_FLAGS: dict[str, bool] = {
     # doesn't work with all nested types.
     # @lifecycle: development
     "PRESTO_EXPAND_DATA": False,
+    # Analyze SQL Lab queries before they run and warn about risky patterns
+    # (Cartesian joins, missing WHERE, SELECT *, UPDATE/DELETE without WHERE).
+    # See SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES.
+    # @lifecycle: development
+    "SQLLAB_QUERY_ANALYSIS": False,
     # Enable Table V2 time comparison feature
     # @lifecycle: development
     "TABLE_V2_TIME_COMPARISON_ENABLED": False,
@@ -1451,6 +1456,25 @@ SQLLAB_ASYNC_TIME_LIMIT_SEC = int(timedelta(hours=6).total_seconds())
 # query costs before they run. These EXPLAIN queries should have a small
 # timeout.
 SQLLAB_QUERY_COST_ESTIMATE_TIMEOUT = int(timedelta(seconds=10).total_seconds())
+
+# Default rules of the SQL Lab query analysis (SQLLAB_QUERY_ANALYSIS feature
+# flag). Each rule can be turned on or off and given a level: "info" and
+# "warning" only show a banner, "danger" also asks for confirmation before the
+# query runs. A request to the analysis API can override them per rule. SQL Lab
+# sends the settings of the user for all five rules with every request, so
+# these defaults apply to API clients that leave `rules` out.
+#   R1: join without a join condition (Cartesian product)
+#   R2: SELECT without a WHERE clause
+#   R3: SELECT *
+#   R4: SELECT without a LIMIT clause
+#   R5: UPDATE or DELETE without a WHERE clause
+SQLLAB_QUERY_ANALYSIS_DEFAULT_RULES: dict[str, dict[str, Any]] = {
+    "R1": {"enabled": True, "level": "danger"},
+    "R2": {"enabled": True, "level": "info"},
+    "R3": {"enabled": True, "level": "info"},
+    "R4": {"enabled": False, "level": "info"},
+    "R5": {"enabled": True, "level": "danger"},
+}
 
 # Timeout duration for SQL Lab fetching query results by the resultsKey.
 # 0 means no timeout.

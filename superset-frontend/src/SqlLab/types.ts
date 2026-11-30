@@ -113,6 +113,8 @@ export type SqlLabRootState = {
     errorMessage: string | null;
     unsavedQueryEditor: UnsavedQueryEditor;
     queryCostEstimates?: Record<string, QueryCostEstimate>;
+    queryAnalyses?: Record<string, QueryAnalysisState>;
+    queryAnalysisSettings?: QueryAnalysisSettings;
     editorTabLastUpdatedAt: number;
     lastUpdatedActiveTab: string;
     destroyedQueryEditors: Record<string, number>;
@@ -158,4 +160,43 @@ export interface QueryCostEstimate {
   completed: string;
   cost: Record<string, any>[];
   error: string;
+}
+
+export type AnalysisLevel = 'info' | 'warning' | 'danger';
+
+export interface QueryAnalysisRuleSetting {
+  enabled: boolean;
+  level: AnalysisLevel;
+}
+
+export interface QueryAnalysisSettings {
+  // turns the whole feature on or off
+  enabled: boolean;
+  // analyze automatically when the query is run
+  autoRun: boolean;
+  // ask for confirmation when the result is at this level or above
+  blockLevel: AnalysisLevel | 'none';
+  // keyed by rule ID (R1 to R5)
+  rules: Record<string, QueryAnalysisRuleSetting>;
+}
+
+export interface QueryAnalysisFinding {
+  rule_id: string;
+  level: AnalysisLevel;
+  statement_index: number;
+  message: string;
+  detail: Record<string, unknown>;
+}
+
+export interface QueryAnalysisResult {
+  level: AnalysisLevel | null;
+  statement_count: number;
+  findings: QueryAnalysisFinding[];
+  explain: Record<string, unknown> | null;
+}
+
+export interface QueryAnalysisState {
+  status: 'idle' | 'running' | 'done' | 'failed';
+  result?: QueryAnalysisResult;
+  error?: string;
 }

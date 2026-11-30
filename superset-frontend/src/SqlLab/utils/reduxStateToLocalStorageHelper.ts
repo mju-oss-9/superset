@@ -58,6 +58,14 @@ const PERSISTENT_QUERY_EDITOR_KEYS = new Set([
   'hideLeftBar',
 ]);
 
+// Keys of the SQL Lab state that are never written to the browser storage with
+// the rest of the state: analysis results only matter for the current page
+// load and the analysis settings are stored under their own key.
+export const NON_PERSISTENT_STATE_KEYS = new Set([
+  'queryAnalyses',
+  'queryAnalysisSettings',
+]);
+
 function shouldEmptyQueryResults(query: QueryResponse) {
   const { startDttm, results } = query;
   return (

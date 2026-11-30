@@ -374,3 +374,51 @@ describe('getInitialState', () => {
     });
   });
 });
+
+test('starts with the default query analysis settings and no results', () => {
+  localStorage.removeItem('sqlLab.queryAnalysisSettings');
+
+  const { sqlLab } = getInitialState(apiData);
+
+  expect(sqlLab.queryAnalyses).toEqual({});
+  expect(sqlLab.queryAnalysisSettings).toEqual({
+    enabled: true,
+    autoRun: true,
+    blockLevel: 'danger',
+    rules: {
+      R1: { enabled: true, level: 'danger' },
+      R2: { enabled: true, level: 'info' },
+      R3: { enabled: true, level: 'info' },
+      R4: { enabled: false, level: 'info' },
+      R5: { enabled: true, level: 'danger' },
+    },
+  });
+});
+
+test('restores the query analysis settings saved in the browser', () => {
+  const saved = {
+    enabled: true,
+    autoRun: false,
+    blockLevel: 'warning',
+    rules: {
+      R1: { enabled: false, level: 'danger' },
+      R2: { enabled: true, level: 'warning' },
+      R3: { enabled: true, level: 'info' },
+      R4: { enabled: true, level: 'info' },
+      R5: { enabled: true, level: 'danger' },
+    },
+  };
+  localStorage.setItem('sqlLab.queryAnalysisSettings', JSON.stringify(saved));
+
+  expect(getInitialState(apiData).sqlLab.queryAnalysisSettings).toEqual(saved);
+  localStorage.removeItem('sqlLab.queryAnalysisSettings');
+});
+
+test('ignores corrupted query analysis settings in the browser', () => {
+  localStorage.setItem('sqlLab.queryAnalysisSettings', '{broken');
+
+  expect(
+    getInitialState(apiData).sqlLab.queryAnalysisSettings.rules.R1,
+  ).toEqual({ enabled: true, level: 'danger' });
+  localStorage.removeItem('sqlLab.queryAnalysisSettings');
+});

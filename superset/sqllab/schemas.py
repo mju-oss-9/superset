@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from marshmallow import fields, Schema
+from marshmallow import fields, Schema, validate
 
 from superset.databases.schemas import ImportV1DatabaseSchema
 
@@ -42,6 +42,37 @@ class EstimateQueryCostSchema(Schema):
     )
     schema = fields.String(
         allow_none=True, metadata={"description": "The database schema"}
+    )
+
+
+class QueryAnalysisRuleSchema(Schema):
+    enabled = fields.Boolean(
+        metadata={"description": "Whether the rule is applied"},
+    )
+    level = fields.String(
+        validate=validate.OneOf(["info", "warning", "danger"]),
+        metadata={"description": "The level reported when the rule matches"},
+    )
+
+
+class AnalyzeQuerySchema(EstimateQueryCostSchema):
+    sql = fields.String(
+        required=True, metadata={"description": "The SQL query to analyze"}
+    )
+    rules = fields.Dict(
+        keys=fields.String(),
+        values=fields.Nested(QueryAnalysisRuleSchema),
+        metadata={
+            "description": (
+                "Rule settings keyed by rule ID (R1 to R5). Rules that are "
+                "left out use the server defaults."
+            ),
+        },
+    )
+    with_explain = fields.Boolean(
+        metadata={
+            "description": "Reserved for the EXPLAIN integration. It has no effect."
+        },
     )
 
 

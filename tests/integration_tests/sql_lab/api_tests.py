@@ -41,6 +41,7 @@ from superset.models.sql_lab import Query
 
 from superset.sql.parse import SQLScript
 from tests.integration_tests.base_tests import SupersetTestCase
+from tests.integration_tests.conftest import with_feature_flags
 from tests.integration_tests.constants import (
     ADMIN_USERNAME,
     GAMMA_SQLLAB_NO_DATA_USERNAME,
@@ -275,6 +276,171 @@ class TestSqlLabApi(SupersetTestCase):
         resp_data = json.loads(rv.data.decode("utf-8"))
         self.assertDictEqual(resp_data, success_resp)  # noqa: PT009
         assert rv.status_code == 200
+
+    @with_feature_flags(SQLLAB_QUERY_ANALYSIS=True)
+    def test_analyze_required_params(self):
+        self.login(ADMIN_USERNAME)
+
+        rv = self.client.post("/api/v1/sqllab/analyze/", json={})
+        resp_data = json.loads(rv.data.decode("utf-8"))
+        assert rv.status_code == 400
+        assert resp_data == {
+            "message": {
+                "sql": ["Missing data for required field."],
+                "database_id": ["Missing data for required field."],
+            }
+        }
+
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={
+                "database_id": 1,
+                "sql": "SELECT 1",
+                "rules": {"R1": {"level": "fatal"}},
+            },
+        )
+        resp_data = json.loads(rv.data.decode("utf-8"))
+        assert rv.status_code == 400
+        assert resp_data == {
+            "message": {
+                "rules": {
+                    "R1": {
+                        "value": {"level": ["Must be one of: info, warning, danger."]}
+                    }
+                }
+            }
+        }
+
+    @with_feature_flags(SQLLAB_QUERY_ANALYSIS=True)
+    def test_analyze_valid_request(self):
+        self.login(ADMIN_USERNAME)
+        database_id = get_example_database().id
+
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={
+                "database_id": database_id,
+                "sql": "SELECT * FROM orders, customers",
+            },
+        )
+        resp_data = json.loads(rv.data.decode("utf-8"))
+        assert rv.status_code == 200
+        result = resp_data["result"]
+        assert result["level"] == "danger"
+        assert result["statement_count"] == 1
+        assert result["explain"] is None
+        assert [finding["rule_id"] for finding in result["findings"]] == [
+            "R1",
+            "R2",
+            "R3",
+        ]
+        assert result["findings"][0]["detail"] == {"tables": ["orders", "customers"]}
+
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={
+                "database_id": database_id,
+                "sql": "SELECT * FROM orders, customers",
+                "rules": {"R1": {"enabled": False}, "R3": {"level": "warning"}},
+            },
+        )
+        resp_data = json.loads(rv.data.decode("utf-8"))
+        assert rv.status_code == 200
+        assert resp_data["result"]["level"] == "warning"
+        assert [f["rule_id"] for f in resp_data["result"]["findings"]] == ["R2", "R3"]
+
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={
+                "database_id": database_id,
+                "sql": "SELECT name FROM birth_names WHERE num > 10 LIMIT 5",
+            },
+        )
+        resp_data = json.loads(rv.data.decode("utf-8"))
+        assert rv.status_code == 200
+        assert resp_data == {
+            "result": {
+                "level": None,
+                "statement_count": 1,
+                "findings": [],
+                "explain": None,
+            }
+        }
+
+    @with_feature_flags(SQLLAB_QUERY_ANALYSIS=True)
+    def test_analyze_invalid_sql_is_not_an_error(self):
+        self.login(ADMIN_USERNAME)
+
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={"database_id": get_example_database().id, "sql": "SELECT FROM WHERE"},
+        )
+        resp_data = json.loads(rv.data.decode("utf-8"))
+        assert rv.status_code == 200
+        assert resp_data["result"]["level"] == "info"
+        assert [f["rule_id"] for f in resp_data["result"]["findings"]] == ["PARSE"]
+
+    @with_feature_flags(SQLLAB_QUERY_ANALYSIS=True)
+    def test_analyze_database_not_found(self):
+        self.login(ADMIN_USERNAME)
+
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={"database_id": 99999, "sql": "SELECT 1"},
+        )
+        assert rv.status_code == 404
+
+    @pytest.mark.usefixtures("create_gamma_sqllab_no_data")
+    @with_feature_flags(SQLLAB_QUERY_ANALYSIS=True)
+    def test_analyze_uses_sqllab_read_permission(self):
+        """
+        SQL Lab users can call the endpoint without a dedicated permission.
+        """
+        self.login(GAMMA_SQLLAB_NO_DATA_USERNAME)
+
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={
+                "database_id": get_example_database().id,
+                "sql": "SELECT * FROM orders, customers",
+            },
+        )
+        resp_data = json.loads(rv.data.decode("utf-8"))
+        assert rv.status_code == 200
+        assert resp_data["result"]["level"] == "danger"
+
+    @with_feature_flags(SQLLAB_QUERY_ANALYSIS=True)
+    def test_analyze_access_denied(self):
+        new_role = Role(name="Dummy Analyze Role", permissions=[])
+        db.session.add(new_role)
+        db.session.commit()
+        unauth_user = self.create_user(
+            "unauth_analyze_user",
+            "password",
+            "Dummy Analyze Role",
+            email="unauth_analyze_user@superset.org",
+        )
+        self.login(username="unauth_analyze_user", password="password")  # noqa: S106
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={"database_id": 1, "sql": "SELECT 1"},
+        )
+
+        assert rv.status_code == 403
+
+        db.session.delete(unauth_user)
+        db.session.delete(new_role)
+        db.session.commit()
+
+    @with_feature_flags(SQLLAB_QUERY_ANALYSIS=False)
+    def test_analyze_disabled_by_feature_flag(self):
+        self.login(ADMIN_USERNAME)
+
+        rv = self.client.post(
+            "/api/v1/sqllab/analyze/",
+            json={"database_id": 1, "sql": "SELECT * FROM orders, customers"},
+        )
+        assert rv.status_code == 404
 
     def test_format_sql_request(self):
         self.login(ADMIN_USERNAME)
