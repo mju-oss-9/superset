@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "count": 200,
+  "seed": 42,
+  "annotation_url": "http://images.cocodataset.org/annotations/annotations_trainval2017.zip",
+  "annotation": "data/annotations/instances_val2017.json",
+  "images_dir": "data/coco/val2017",
+  "manifest_dir": "manifests",
+  "output_dir": "artifacts/mvp",
+  "model_name": "yolo11n.pt",
+  "model_path": "models/yolo11n.pt",
+  "inference": {"imgsz": 640, "conf": 0.001, "iou": 0.70, "max_det": 300, "device": "auto"},
+  "evaluation": {"confidence": 0.25, "matching_iou": 0.50}
+}
