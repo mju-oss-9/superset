@@ -147,10 +147,11 @@ def _connection():
 
 def _apply_sql(conn):
     for name in ("schema.sql", "views.sql"):
-        script = (SQL_DIR / name).read_text(encoding="utf-8")
-        for statement in script.split(";"):
-            if statement.strip():
-                conn.execute(statement)
+        # Send each file as one script. Splitting on ";" breaks on the ASF
+        # license header ("License"); you may not use ...) and on any future
+        # literal containing ";". psycopg runs multiple statements in a single
+        # execute() when no parameters are passed.
+        conn.execute((SQL_DIR / name).read_text(encoding="utf-8"))
 
 
 def _load_rows(conn, bundle):
