@@ -36,7 +36,7 @@ services:
   vision-images:
     image: nginx:stable-alpine
     ports:
-      - "${VISION_IMAGE_PORT:-8089}:80"
+      - "127.0.0.1:${VISION_IMAGE_PORT:-8089}:80"
     volumes:
       - ${VISION_IMAGE_DIR:?compose.sh sets VISION_IMAGE_DIR}:/usr/share/nginx/html/coco/val2017:ro
     restart: unless-stopped
