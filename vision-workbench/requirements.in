@@ -1,0 +1,12 @@
+# Initial dependencies only; not a tested environment or version lock.
+# Select the torch/torchvision build after the host CUDA check.
+ultralytics
+torch
+torchvision
+numpy
+Pillow
+pycocotools
+SQLAlchemy
+psycopg[binary]
+PyYAML
+pytest

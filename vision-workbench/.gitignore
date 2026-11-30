@@ -1,0 +1,13 @@
+data/
+models/
+.venv/
+.venv-inference/
+.env.local
+__pycache__/
+.pytest_cache/
+*.pt
+artifacts/*
+!artifacts/environment.json
+!artifacts/test-results.txt
+!artifacts/preflight.json
+superset-assets/*
