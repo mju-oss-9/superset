@@ -37,3 +37,26 @@ CREATE TABLE IF NOT EXISTS results (
     direction VARCHAR(20),
     reason TEXT
 );
+
+-- 최신 탐지 결과 (Superset 데이터셋용)
+-- results에는 실행(run_id)마다 결과가 쌓이므로, 시리즈별 가장 최근 실행의 결과만 보여 준다.
+CREATE OR REPLACE VIEW latest_results AS
+SELECT
+    r.result_id,
+    r.run_id,
+    d.series_id,
+    r.ts,
+    r.value,
+    r.baseline,
+    r.score,
+    r.is_anomaly,
+    r.direction,
+    r.reason,
+    d.created_at AS run_created_at
+FROM results r
+JOIN detect_runs d ON d.run_id = r.run_id
+WHERE r.run_id = (
+    SELECT MAX(d2.run_id)
+    FROM detect_runs d2
+    WHERE d2.series_id = d.series_id
+);

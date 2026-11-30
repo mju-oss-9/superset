@@ -1,3 +1,4 @@
+import math
 
 import psycopg2
 import pandas as pd
@@ -91,19 +92,31 @@ def save_results(df, config):
                     else float(row.baseline)
                 )
 
+                # 무한대 점수(이전 값이 모두 같을 때의 이탈)는 NULL로 저장해
+                # Superset 차트가 Infinity 값 때문에 깨지지 않게 한다.
                 score = (
-                    None if pd.isna(row.score)
+                    None
+                    if pd.isna(row.score) or math.isinf(row.score)
                     else float(row.score)
                 )
 
-                direction = row.anomaly_direction
+                # 비이상치는 NULL. 문자열 'NaN'이 저장되지 않도록 결측을 None으로 바꾼다.
+                direction = (
+                    row.anomaly_direction
+                    if row.is_anomaly and isinstance(row.anomaly_direction, str)
+                    else None
+                )
 
                 reason = None
                 if row.is_anomaly:
+                    score_text = (
+                        f"{score:.2f}" if score is not None
+                        else "기준선 변동 없음(이전 값이 모두 같음)"
+                    )
                     reason = (
                         f"현재 값: {row.value:.2f}, "
                         f"기준선: {baseline:.2f}, "
-                        f"점수: {score:.2f}, "
+                        f"점수: {score_text}, "
                         f"탐지 방향: {direction}"
                     )
 

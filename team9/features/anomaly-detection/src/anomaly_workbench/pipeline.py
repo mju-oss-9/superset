@@ -1,3 +1,5 @@
+import argparse
+
 from anomaly_workbench.database import save_results
 from anomaly_workbench.io import load_config
 from anomaly_workbench.data import generate_sample
@@ -58,5 +60,24 @@ def run(config_path=None):
     return result
 
 
+def main(argv=None):
+    """
+    명령행 인자로 설정 파일 경로를 받는다. 생략하면 기본 위치의 config.yaml을 쓴다.
+    """
+
+    parser = argparse.ArgumentParser(
+        description="Robust Z-score 이상치 탐지 파이프라인"
+    )
+    parser.add_argument(
+        "config",
+        nargs="?",
+        default=None,
+        help="설정 파일 경로 (기본값: anomaly-detection/config.yaml)",
+    )
+    args = parser.parse_args(argv)
+
+    run(args.config)
+
+
 if __name__ == "__main__":
-    run()
+    main()
